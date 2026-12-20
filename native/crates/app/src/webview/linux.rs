@@ -775,8 +775,7 @@ impl Native {
         });
         // The page background shows until the host page paints, as the transparent iframe does upstream.
         web.set_background_color(&gdk::RGBA::new(0., 0., 0., 0.));
-        // The host page's host is trusted before its first load, so the page never waits on the proxy's CONNECT for it.
-        if let Some(host) = proxied_host(&url) {
+        for host in trusted_before_load(&url) {
             context.allow_tls_certificate_for_host(&trusted, &host);
         }
         reload_on_own_certificate(&web, context.clone(), trusted);
@@ -842,6 +841,14 @@ impl Native {
 fn proxied_host(url: &str) -> Option<String> {
     let host = url::Url::parse(url).ok()?.host_str()?.to_ascii_lowercase();
     (is_subdomain(&host, HOST_SITE) || is_subdomain(&host, RESOURCE_AUTHORITY)).then_some(host)
+}
+
+/// The hosts a view trusts the proxy's certificate for before its first load: the host page's and the local files'
+/// resource host. The trust each CONNECT asks for reaches the network process over WebKit's IPC, which can arrive after
+/// the handshake on the tunnel; the page's first parallel loads from `file+` (the Markdown preview's pre.js and
+/// stylesheets) then failed with "Unacceptable TLS certificate", index.js threw without pre.js, and the preview stayed blank.
+fn trusted_before_load(url: &str) -> Vec<String> {
+    proxied_host(url).into_iter().chain([format!("file+.{RESOURCE_AUTHORITY}")]).collect()
 }
 
 /// How many times one view reloads a page its own certificate was refused for before WebKit's error page shows.
@@ -1146,7 +1153,7 @@ mod tests {
     use gpui::{Modifiers, MouseButton};
     use gtk::gdk;
 
-    use super::{GdkPointer, OffscreenState, Pointer, ProxyAuth, authorize_proxy_client, gdk_pointer, is_own_connection, proxied_host, proxy_credentials, read_image, unpremultiply_bgra};
+    use super::{GdkPointer, OffscreenState, Pointer, ProxyAuth, authorize_proxy_client, gdk_pointer, is_own_connection, proxied_host, proxy_credentials, read_image, trusted_before_load, unpremultiply_bgra};
 
     #[test]
     fn unpremultiply_matches_the_division_for_every_alpha_and_channel() {
@@ -1189,6 +1196,14 @@ mod tests {
         assert_eq!(proxied_host("https://example.com/index.html"), None);
         assert_eq!(proxied_host("https://vscode-webview.vscode-cdn.net.example.com/"), None);
         assert_eq!(proxied_host("not a url"), None);
+    }
+
+    #[test]
+    fn a_view_trusts_its_host_page_and_local_resources_before_its_first_load() {
+        assert_eq!(trusted_before_load("https://abc123.vscode-webview.vscode-cdn.net/index.html?id=1"), ["abc123.vscode-webview.vscode-cdn.net", "file+.vscode-resource.vscode-cdn.net"]);
+        // Every local resource URL's host is among them: the proxy answers it with its own certificate.
+        let local = trusted_before_load("https://abc123.vscode-webview.vscode-cdn.net/index.html");
+        assert!(local.contains(&proxied_host("https://file%2B.vscode-resource.vscode-cdn.net/home/a/media/pre.js").expect("a proxied host")));
     }
 
     fn loopback(last: u8, port: u16) -> SocketAddrV4 {
