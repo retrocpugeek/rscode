@@ -24,7 +24,7 @@ shutil.copytree(webkit, helpers, ignore=shutil.ignore_patterns('MiniBrowser'))
 tls = system / 'gio/modules/libgiognutls.so'
 (root / 'gio').mkdir()
 shutil.copyfile(tls, root / 'gio' / tls.name)
-libraries = {'libGLESv2.so.2': system / 'libGLESv2.so.2'}
+libraries = {}
 for binary in [app, tls, *helpers.glob('WebKit*Process'), *helpers.glob('injected-bundle/*.so')]:
     deps = subprocess.check_output(['ldd', binary], text=True)
     if 'not found' in deps:
@@ -42,6 +42,15 @@ for binary in [app, tls, *helpers.glob('WebKit*Process'), *helpers.glob('injecte
 
 for name, path in libraries.items():
     shutil.copyfile(path, lib / name)
+
+# libepoxy loads GLES by name. libGLESv2 is a libglvnd stub whose dispatch slots must match the host's libGLdispatch,
+# left to the host above: Jammy's copy (libglvnd 1.4) beside a host libglvnd 1.7 gets another entry point and the web
+# process aborts, a blank webview (rscode#1211). So it stays out of `lib`, which `$ORIGIN/../lib` puts first, and AppRun
+# offers this copy only to a host that has none.
+fallback = root / 'lib-fallback'
+fallback.mkdir()
+gles = system / 'libGLESv2.so.2'
+shutil.copyfile(gles, fallback / gles.name)
 
 # WebKitGTK release builds ignore WEBKIT_EXEC_PATH. Keep the helper directory reachable at a
 # fixed path through the descriptor opened by AppRun, including when the mount name has spaces.
@@ -68,7 +77,7 @@ subprocess.run(['glib-compile-schemas', '--strict', schemas], check=True)
 # Keep the distribution's license notices and source package versions with the libraries.
 notices = root / 'licenses'
 shutil.copytree('/usr/share/common-licenses', notices / 'common-licenses')
-owners = subprocess.check_output(['dpkg-query', '-S', *{'*/' + p.resolve().name for p in [tls, *libraries.values()]}], text=True)
+owners = subprocess.check_output(['dpkg-query', '-S', *{'*/' + p.resolve().name for p in [tls, gles, *libraries.values()]}], text=True)
 packages = sorted({line.split(':')[0] for line in owners.splitlines() if ': /' in line} | {'gsettings-desktop-schemas'})
 for pkg in packages:
     notice = Path('/usr/share/doc') / pkg / 'copyright'
