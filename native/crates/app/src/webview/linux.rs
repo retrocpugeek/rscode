@@ -925,6 +925,7 @@ impl Native {
         let address = gio::InetSocketAddress::new(&gio::InetAddress::new_loopback(gio::SocketFamily::Ipv4), 0);
         let address = proxy.add_address(&address, gio::SocketType::Stream, gio::SocketProtocol::Tcp, None::<&glib::Object>).expect("a loopback port");
         let port = address.downcast::<gio::InetSocketAddress>().expect("an inet address").port();
+        let trusted = certificate.clone();
         let (proxy_token, proxy_auth) = proxy_credentials();
         let state = Rc::new(ProxyState { resources: resources.clone(), context: context.clone(), certificate, tls, port, proxy_auth });
         proxy.connect_incoming(move |_, connection, _| {
