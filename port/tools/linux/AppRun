@@ -25,11 +25,6 @@ if [ -d "$root/webkit" ]; then
   export WEBKIT_INJECTED_BUNDLE_PATH="$root/webkit/injected-bundle"
   export GIO_EXTRA_MODULES="$root/gio${GIO_EXTRA_MODULES:+:$GIO_EXTRA_MODULES}"
   export GSETTINGS_SCHEMA_DIR="$root/schemas"
-  # libepoxy loads libGLESv2 by name. It belongs to the host's libglvnd, as the bundled copy's dispatch slots differ from
-  # a newer host's libGLdispatch (rscode#1211); a host without one gets the bundled copy.
-  if [ -d "$root/lib-fallback" ] && ! LC_ALL=C PATH="$PATH:/sbin:/usr/sbin" ldconfig -p 2>/dev/null | grep -q '[[:space:]]libGLESv2\.so\.2 '; then
-    export LD_LIBRARY_PATH="$root/lib-fallback${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-  fi
 fi
 "$app" "$@"
 code=$?

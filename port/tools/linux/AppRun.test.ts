@@ -14,21 +14,17 @@ function script(path: string, body: string) {
 }
 
 // Starts AppRun as the AppImage does: the executable name filled in, APPDIR set by the runtime. `app` is the body of
-// the fake binary, `ldd` the output of the fake ldd, `ldconfig` the output of the fake `ldconfig -p`. `fallback` adds
-// the image's lib-fallback folder. A fake zenity records the dialog it would show.
-function run({ app, bundled = false, fallback = false, ldd = '', lddError = '', ldconfig = '', display = true, args = [] as string[] }) {
+// the fake binary, `ldd` the output of the fake ldd. A fake zenity records the dialog it would show.
+function run({ app, bundled = false, ldd = '', lddError = '', display = true, args = [] as string[] }) {
 	const dir = mkdtempSync(join(tmpdir(), 'apprun-'));
 	dirs.push(dir);
 	if (bundled) mkdirSync(join(dir, 'webkit'));
-	if (fallback) mkdirSync(join(dir, 'lib-fallback'));
 	const appRun = join(dir, 'AppRun');
 	writeFileSync(appRun, readFileSync(join(import.meta.dir, 'AppRun'), 'utf8').replaceAll('@@NAME@@', 'rscode'));
 	script(join(dir, 'rscode'), app);
 	writeFileSync(join(dir, 'ldd.stdout'), ldd);
 	writeFileSync(join(dir, 'ldd.stderr'), lddError);
 	script(join(dir, 'ldd'), 'cat "$APPDIR/ldd.stdout"; cat "$APPDIR/ldd.stderr" >&2');
-	writeFileSync(join(dir, 'ldconfig.stdout'), ldconfig);
-	script(join(dir, 'ldconfig'), 'cat "$APPDIR/ldconfig.stdout"');
 	script(join(dir, 'zenity'), `printf '%s\\n' "$@" > '${join(dir, 'dialog')}'`);
 	const env = { ...process.env, APPDIR: dir, PATH: `${dir}${delimiter}${process.env.PATH}`, DISPLAY: display ? ':0' : '', WAYLAND_DISPLAY: '' };
 	const result = Bun.spawnSync(['sh', appRun, ...args], { env });
@@ -95,19 +91,4 @@ test.skipIf(process.platform !== 'linux')('WebKit finds helpers under the mount 
 	});
 	expect(code).toBe(0);
 	expect(stdout.trim()).toBe(process.env.LD_LIBRARY_PATH ?? '');
-});
-
-// ldconfig -p indents each entry with a tab.
-const hostGles = '1 libs found in cache `/etc/ld.so.cache\'\n\tlibGLESv2.so.2 (libc6,x86-64) => /usr/lib/x86_64-linux-gnu/libGLESv2.so.2\n';
-
-test("a host's own libGLESv2 is kept: the bundled copy's dispatch slots need the bundled libGLdispatch (rscode#1211)", () => {
-	const { code, stdout } = run({ bundled: true, fallback: true, ldconfig: hostGles, app: 'echo "$LD_LIBRARY_PATH"' });
-	expect(code).toBe(0);
-	expect(stdout).not.toContain('lib-fallback');
-});
-
-test('a host without libGLESv2 gets the bundled copy', () => {
-	const { code, stdout } = run({ bundled: true, fallback: true, ldconfig: '0 libs found in cache\n', app: 'echo "$LD_LIBRARY_PATH"' });
-	expect(code).toBe(0);
-	expect(stdout.trim().split(':')[0]).toEndWith('/lib-fallback');
 });

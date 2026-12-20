@@ -20,7 +20,9 @@ helpers = root / 'webkit'
 shutil.copytree(webkit, helpers, ignore=shutil.ignore_patterns('MiniBrowser'))
 
 # Resolve the complete dependency tree on the build host. Leave glibc and the graphics driver stack to the desktop.
-# EGL loads GLES by name. WebKit uses GIO's TLS backend for HTTPS.
+# WebKit uses GIO's TLS backend for HTTPS. libepoxy loads libGLESv2 by name, from the host too: it is a libglvnd stub
+# whose dispatch slots must match the host's libGLdispatch, and Jammy's copy beside a newer libglvnd aborts the web
+# process, a blank webview (rscode#1211).
 tls = system / 'gio/modules/libgiognutls.so'
 (root / 'gio').mkdir()
 shutil.copyfile(tls, root / 'gio' / tls.name)
@@ -36,21 +38,12 @@ for binary in [app, tls, *helpers.glob('WebKit*Process'), *helpers.glob('injecte
         # "did not find extension DRI_Mesa version 1"), which leaves WebKit's web process without a GPU.
         # libxkbcommon parses the host's Compose file, whose keysyms Jammy's copy may not know. Mixing a host
         # libxkbcommon with a bundled libxkbcommon-x11 crashes, so leave both to the host (rscode#1077).
-        if re.fullmatch(r'lib(c|m|dl|rt|pthread|resolv|util|mvec|anl|GL|GLX|EGL|GLdispatch|drm|gbm|vulkan|wayland-client|wayland-server|xkbcommon|xkbcommon-x11|gcc_s|stdc\+\+)\.so\.\d+', name):
+        if re.fullmatch(r'lib(c|m|dl|rt|pthread|resolv|util|mvec|anl|GL|GLX|EGL|GLESv2|GLdispatch|drm|gbm|vulkan|wayland-client|wayland-server|xkbcommon|xkbcommon-x11|gcc_s|stdc\+\+)\.so\.\d+', name):
             continue
         libraries[name] = Path(path)
 
 for name, path in libraries.items():
     shutil.copyfile(path, lib / name)
-
-# libepoxy loads GLES by name. libGLESv2 is a libglvnd stub whose dispatch slots must match the host's libGLdispatch,
-# left to the host above: Jammy's copy (libglvnd 1.4) beside a host libglvnd 1.7 gets another entry point and the web
-# process aborts, a blank webview (rscode#1211). So it stays out of `lib`, which `$ORIGIN/../lib` puts first, and AppRun
-# offers this copy only to a host that has none.
-fallback = root / 'lib-fallback'
-fallback.mkdir()
-gles = system / 'libGLESv2.so.2'
-shutil.copyfile(gles, fallback / gles.name)
 
 # WebKitGTK release builds ignore WEBKIT_EXEC_PATH. Keep the helper directory reachable at a
 # fixed path through the descriptor opened by AppRun, including when the mount name has spaces.
@@ -77,7 +70,7 @@ subprocess.run(['glib-compile-schemas', '--strict', schemas], check=True)
 # Keep the distribution's license notices and source package versions with the libraries.
 notices = root / 'licenses'
 shutil.copytree('/usr/share/common-licenses', notices / 'common-licenses')
-owners = subprocess.check_output(['dpkg-query', '-S', *{'*/' + p.resolve().name for p in [tls, gles, *libraries.values()]}], text=True)
+owners = subprocess.check_output(['dpkg-query', '-S', *{'*/' + p.resolve().name for p in [tls, *libraries.values()]}], text=True)
 packages = sorted({line.split(':')[0] for line in owners.splitlines() if ': /' in line} | {'gsettings-desktop-schemas'})
 for pkg in packages:
     notice = Path('/usr/share/doc') / pkg / 'copyright'

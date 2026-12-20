@@ -843,10 +843,7 @@ fn proxied_host(url: &str) -> Option<String> {
     (is_subdomain(&host, HOST_SITE) || is_subdomain(&host, RESOURCE_AUTHORITY)).then_some(host)
 }
 
-/// The hosts a view trusts the proxy's certificate for before its first load: the host page's and the local files'
-/// resource host. The trust each CONNECT asks for reaches the network process over WebKit's IPC, which can arrive after
-/// the handshake on the tunnel; the page's first parallel loads from `file+` (the Markdown preview's pre.js and
-/// stylesheets) then failed with "Unacceptable TLS certificate", index.js threw without pre.js, and the preview stayed blank.
+/// Hosts trusted before the first load: a CONNECT's own trust can reach the network process after the handshake (port/notes.md Webviews).
 fn trusted_before_load(url: &str) -> Vec<String> {
     proxied_host(url).into_iter().chain([format!("file+.{RESOURCE_AUTHORITY}")]).collect()
 }
