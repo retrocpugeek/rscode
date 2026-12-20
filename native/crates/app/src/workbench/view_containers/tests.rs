@@ -452,6 +452,30 @@ fn run(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext, co
     cx.update(|window, cx| drop(window.draw(cx)));
 }
 
+/// viewDescriptorService.ts `getViewContainerLocation`: a container an extension declares for the panel and the user
+/// moved to the side bar (`viewContainerLocations`) is laid out and drawn there. The side bar laid out only the
+/// containers declared for it, so drawing the moved one aborted the app at start (`panes`: "a container is laid out
+/// before use").
+#[gpui::test]
+fn a_panel_container_moved_to_the_side_bar_draws_its_panes_there(cx: &mut TestAppContext) {
+    let (workbench, cx, _) = removable_containers(cx);
+    workbench.update(cx, |workbench, cx| {
+        let mut customizations = std::rc::Rc::unwrap_or_clone(workbench.view_customizations());
+        customizations["viewContainerLocations"]["workbench.view.extension.portPanel"] = serde_json::json!(0);
+        workbench.save_view_customizations(&customizations);
+        workbench.side_bar_view = SideBarView::Contributed("workbench.view.extension.portPanel");
+        workbench.set_part_hidden(Part::SideBar, false, cx);
+        cx.notify();
+    });
+    cx.update(|window, cx| drop(window.draw(cx)));
+    workbench.read_with(cx, |workbench, _| {
+        assert_eq!(workbench.container_location("workbench.view.extension.portPanel"), Part::SideBar);
+        assert!(workbench.panes_laid_out(PaneContainer::Contributed("workbench.view.extension.portPanel")));
+    });
+    assert!(cx.debug_bounds("pane-header-portPanel.first").is_some());
+    assert!(cx.debug_bounds("pane-header-portPanel.second").is_some());
+}
+
 /// paneCompositePart.ts `registry.onDidDeregister`: an extension's container that goes while the side bar and the
 /// panel show it (the extension disabled or uninstalled) leaves each part on its default container, Explorer and
 /// Terminal, and viewsService.ts `onDidDeregisterViewContainer` disposes its open command and its views' focus commands.
@@ -742,4 +766,27 @@ fn a_contributed_container_icon_loads_its_font_and_is_removed_on_reload(cx: &mut
     });
     cx.run_until_parked();
     workbench.read_with(cx, |workbench, _| assert!(workbench.icon_glyph(&["sample-logo"], 24.).is_none()));
+}
+
+#[gpui::test]
+fn a_moved_contributed_container_in_side_bar_is_laid_out(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    let theme = load_theme(&[themes], "Dark Modern").unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../port/fixtures/extensions/contributed-panes");
+    let extension = scan_extension(&fixture, false).unwrap();
+    let (workbench, cx) = cx.add_window_view(|_, cx| {
+        let mut workbench = Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), crate::default_settings(), HostSync::new(std::sync::mpsc::channel().0), cx);
+        workbench.set_tree_views(std::slice::from_ref(&extension), cx);
+        workbench
+    });
+    let moved_id = "workbench.view.extension.portPanel";
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.move_view_container(moved_id, Part::SideBar, window, cx);
+        workbench.layout_view_panes(700., cx);
+        let container = PaneContainer::Contributed(moved_id);
+        assert!(workbench.panes_laid_out(container));
+        assert!(workbench.panes(container).view.is_some());
+        assert!(!workbench.pane_hovered(container, "x", window));
+    });
 }
