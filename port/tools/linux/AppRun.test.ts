@@ -99,9 +99,11 @@ test.skipIf(process.platform !== 'linux')('WebKit finds helpers under the mount 
 });
 
 // A folder holding a libGLESv2.so.2 with an ELF header: 64-bit for x86-64 (e_machine 0x3e) unless told otherwise.
-function hostLibrary({ elfClass = 2, machine = 0x3e } = {}) {
-	const dir = mkdtempSync(join(tmpdir(), 'apprun-host-'));
-	dirs.push(dir);
+function hostLibrary({ elfClass = 2, machine = 0x3e, folder = '' } = {}) {
+	const top = mkdtempSync(join(tmpdir(), 'apprun-host-'));
+	dirs.push(top);
+	const dir = join(top, folder);
+	mkdirSync(dir, { recursive: true });
 	const header = new Uint8Array(64);
 	header.set([0x7f, 0x45, 0x4c, 0x46, elfClass, 1, 1]);
 	header.set([3, 0, machine & 0xff, machine >> 8], 16);
@@ -119,6 +121,12 @@ test.skipIf(notLinux)("a host's own libGLESv2 is kept: descriptor 8 names the em
 	expect(code).toBe(0);
 	expect(stdout).toContain('/gles/none\n');
 	expect(stdout).toContain('path=\n');
+});
+test.skipIf(notLinux)('a cached host copy whose path has a space is kept', () => {
+	const ldconfig = cache(`libGLESv2.so.2 (libc6,x86-64) => ${hostLibrary({ folder: 'graphics driver' })}/libGLESv2.so.2`);
+	const { code, stdout } = run({ bundled: true, gles: true, ldconfig, app: glesDescriptor });
+	expect(code).toBe(0);
+	expect(stdout).toContain('/gles/none\n');
 });
 test.skipIf(notLinux)('a host without libGLESv2 gets the bundled copy through descriptor 8, not a library path', () => {
 	const { code, stdout } = run({ bundled: true, gles: true, ldconfig: noCache, app: glesDescriptor });

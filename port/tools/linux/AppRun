@@ -46,7 +46,7 @@ if [ -d "$root/webkit" ]; then
     )
     gles=fallback
     if [ -n "$abi" ] && LC_ALL=C PATH="$PATH:/sbin:/usr/sbin" ldconfig -p 2>/dev/null |
-      awk -v entry="(libc6,$abi" '$1 == "libGLESv2.so.2" && ($2 == entry ")" || $2 == entry ",") && (getline byte < $NF) >= 0 { found = 1; exit } END { exit !found }'; then
+      awk -v entry="(libc6,$abi" '$1 == "libGLESv2.so.2" && ($2 == entry ")" || $2 == entry ",") && (getline byte < substr($0, index($0, " => ") + 4)) >= 0 { found = 1; exit } END { exit !found }'; then
       gles=none
     else
       # The loader splits LD_LIBRARY_PATH at `:` and `;`, and an empty entry is the current folder (a trailing `:` too).
