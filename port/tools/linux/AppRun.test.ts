@@ -14,23 +14,24 @@ function script(path: string, body: string) {
 }
 
 // Starts AppRun as the AppImage does: the executable name filled in, APPDIR set by the runtime. `app` is the body of
-// the fake binary, `ldd` the output of the fake ldd, `ldconfig` that of the fake `ldconfig -p`. `gles` adds the image's
-// gles/none and gles/fallback folders. A fake zenity records the dialog it would show.
-function run({ app, bundled = false, gles = false, ldd = '', lddError = '', ldconfig = '', display = true, args = [] as string[] }) {
+// the fake binary, `ldd` the output of the fake ldd, `ldconfig` that of the fake `ldconfig -p` (`null`: it fails). `gles`
+// adds the image's gles/none and gles/fallback folders, `arch` is the image's `uname -m` and `libraryPath` the
+// LD_LIBRARY_PATH it starts with. A fake zenity records the dialog it would show.
+function run({ app, bundled = false, gles = false, arch = 'x86_64', libraryPath = '', ldd = '', lddError = '', ldconfig = '' as string | null, display = true, args = [] as string[] }) {
 	const dir = mkdtempSync(join(tmpdir(), 'apprun-'));
 	dirs.push(dir);
 	if (bundled) mkdirSync(join(dir, 'webkit'));
 	if (gles) for (const name of ['none', 'fallback']) mkdirSync(join(dir, 'gles', name), { recursive: true });
 	const appRun = join(dir, 'AppRun');
-	writeFileSync(appRun, readFileSync(join(import.meta.dir, 'AppRun'), 'utf8').replaceAll('@@NAME@@', 'rscode'));
+	writeFileSync(appRun, readFileSync(join(import.meta.dir, 'AppRun'), 'utf8').replaceAll('@@NAME@@', 'rscode').replaceAll('@@ARCH@@', arch));
 	script(join(dir, 'rscode'), app);
 	writeFileSync(join(dir, 'ldd.stdout'), ldd);
 	writeFileSync(join(dir, 'ldd.stderr'), lddError);
 	script(join(dir, 'ldd'), 'cat "$APPDIR/ldd.stdout"; cat "$APPDIR/ldd.stderr" >&2');
-	writeFileSync(join(dir, 'ldconfig.stdout'), ldconfig);
-	script(join(dir, 'ldconfig'), 'cat "$APPDIR/ldconfig.stdout"');
+	writeFileSync(join(dir, 'ldconfig.stdout'), ldconfig ?? '');
+	script(join(dir, 'ldconfig'), ldconfig === null ? 'exit 1' : 'cat "$APPDIR/ldconfig.stdout"');
 	script(join(dir, 'zenity'), `printf '%s\\n' "$@" > '${join(dir, 'dialog')}'`);
-	const env = { ...process.env, APPDIR: dir, PATH: `${dir}${delimiter}${process.env.PATH}`, DISPLAY: display ? ':0' : '', WAYLAND_DISPLAY: '' };
+	const env = { ...process.env, APPDIR: dir, PATH: `${dir}${delimiter}${process.env.PATH}`, DISPLAY: display ? ':0' : '', WAYLAND_DISPLAY: '', LD_LIBRARY_PATH: libraryPath };
 	const result = Bun.spawnSync(['sh', appRun, ...args], { env });
 	const dialogFile = join(dir, 'dialog');
 	return { code: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString(), dialog: existsSync(dialogFile) ? readFileSync(dialogFile, 'utf8') : undefined };
@@ -94,7 +95,7 @@ test.skipIf(process.platform !== 'linux')('WebKit finds helpers under the mount 
 		app: 'test "$(readlink /proc/self/fd/9)" = "$APPDIR/webkit" && test "$WEBKIT_INJECTED_BUNDLE_PATH" = "$APPDIR/webkit/injected-bundle" && echo "$LD_LIBRARY_PATH"',
 	});
 	expect(code).toBe(0);
-	expect(stdout.trim()).toBe(process.env.LD_LIBRARY_PATH ?? '');
+	expect(stdout.trim()).toBe('');
 });
 
 // ldconfig -p indents each entry with a tab.
@@ -105,12 +106,43 @@ test.skipIf(process.platform !== 'linux')("a host's own libGLESv2 is kept: descr
 	const { code, stdout } = run({ bundled: true, gles: true, ldconfig: hostGles, app: glesDescriptor });
 	expect(code).toBe(0);
 	expect(stdout).toContain('/gles/none\n');
-	expect(stdout).toContain(`path=${process.env.LD_LIBRARY_PATH ?? ''}\n`);
+	expect(stdout).toContain('path=\n');
 });
 
 test.skipIf(process.platform !== 'linux')('a host without libGLESv2 gets the bundled copy through descriptor 8, not a library path', () => {
 	const { code, stdout } = run({ bundled: true, gles: true, ldconfig: '0 libs found in cache\n', app: glesDescriptor });
 	expect(code).toBe(0);
 	expect(stdout).toContain('/gles/fallback\n');
-	expect(stdout).toContain(`path=${process.env.LD_LIBRARY_PATH ?? ''}\n`);
+	expect(stdout).toContain('path=\n');
+});
+// ldconfig -p starts with this line.
+const cacheHeader = '1 libs found in cache `/etc/ld.so.cache\'\n';
+// Another architecture's copy cannot load in this one's processes (rscode#1417).
+test.skipIf(process.platform !== 'linux').each([
+	['x86_64', `${cacheHeader}\tlibGLESv2.so.2 (libc6) => /usr/lib/i386-linux-gnu/libGLESv2.so.2\n`, '/gles/fallback'],
+	['x86_64', `${cacheHeader}\tlibGLESv2.so.2 (libc6,x86-64, OS ABI: Linux 3.2.0) => /usr/lib64/libGLESv2.so.2\n`, '/gles/none'],
+	['aarch64', `${cacheHeader}\tlibGLESv2.so.2 (libc6,AArch64) => /usr/lib/aarch64-linux-gnu/libGLESv2.so.2\n`, '/gles/none'],
+	['aarch64', hostGles, '/gles/fallback'],
+])('on %s, a cache with %j selects %s', (arch, ldconfig, folder) => {
+	const { code, stdout } = run({ bundled: true, gles: true, arch, ldconfig, app: glesDescriptor });
+	expect(code).toBe(0);
+	expect(stdout).toContain(`${folder}\n`);
+});
+test.skipIf(process.platform !== 'linux')("a host libGLESv2 on LD_LIBRARY_PATH but not in the cache is kept: the RPATH's fallback would hide it", () => {
+	const dir = mkdtempSync(join(tmpdir(), 'apprun-host-'));
+	dirs.push(dir);
+	writeFileSync(join(dir, 'libGLESv2.so.2'), '');
+	const libraryPath = `/nonexistent:${dir}`;
+	const { code, stdout } = run({ bundled: true, gles: true, libraryPath, ldconfig: '0 libs found in cache\n', app: glesDescriptor });
+	expect(code).toBe(0);
+	expect(stdout).toContain('/gles/none\n');
+	expect(stdout).toContain(`path=${libraryPath}\n`);
+});
+test.skipIf(process.platform !== 'linux')('without a linker cache, a host copy on LD_LIBRARY_PATH still counts and none gets the fallback', () => {
+	const dir = mkdtempSync(join(tmpdir(), 'apprun-host-'));
+	dirs.push(dir);
+	writeFileSync(join(dir, 'libGLESv2.so.2'), '');
+	expect(run({ bundled: true, gles: true, libraryPath: dir, ldconfig: null, app: glesDescriptor }).stdout).toContain('/gles/none\n');
+	// An architecture without default folders here, so the build host's own libraries play no part.
+	expect(run({ bundled: true, gles: true, arch: 'riscv64', ldconfig: null, app: glesDescriptor }).stdout).toContain('/gles/fallback\n');
 });

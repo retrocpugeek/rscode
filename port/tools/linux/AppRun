@@ -1,5 +1,5 @@
 #!/bin/sh
-# AppRun of the AppImage (port/tools/linux/appimage fills in @@NAME@@, the executable). Even with bundled libraries,
+# AppRun of the AppImage (port/tools/linux/appimage fills in @@NAME@@, the executable, and @@ARCH@@, its `uname -m`). Even with bundled libraries,
 # when the system lacks a required library or version, the dynamic loader can fail before any of the app's code
 # runs, with stderr invisible on a double-click (rscode#248). Wait for the app as upstream's
 # resources/linux/bin/code.sh does, and check for a loader error before showing the diagnostic dialog.
@@ -26,14 +26,34 @@ if [ -d "$root/webkit" ]; then
   export GIO_EXTRA_MODULES="$root/gio${GIO_EXTRA_MODULES:+:$GIO_EXTRA_MODULES}"
   export GSETTINGS_SCHEMA_DIR="$root/schemas"
   # libGLESv2 must match the host's libGLdispatch (rscode#1211): the editor's and WebKit's RPATH end in /proc/self/fd/8,
-  # which names the bundled copy only on a host without one. A descriptor, not LD_LIBRARY_PATH, keeps terminals and
-  # extensions on the host's libraries.
+  # which names the bundled copy only on a host without one (rscode#1417). A descriptor, not LD_LIBRARY_PATH, keeps
+  # terminals and extensions on the host's libraries. The host's copy counts when the loader can use it: in the linker
+  # cache for this architecture (another one's cannot load), or in a folder of LD_LIBRARY_PATH, which the loader
+  # searches after the RPATH, so the fallback would hide it. Without a cache, this architecture's library folders.
   if [ -d "$root/gles" ]; then
-    if LC_ALL=C PATH="$PATH:/sbin:/usr/sbin" ldconfig -p 2>/dev/null | grep -q '[[:space:]]libGLESv2\.so\.2 '; then
-      exec 8<"$root/gles/none"
+    case @@ARCH@@ in
+      x86_64) abi=x86-64 triplet=x86_64-linux-gnu ;;
+      aarch64) abi=AArch64 triplet=aarch64-linux-gnu ;;
+      *) abi= triplet= ;;
+    esac
+    gles=fallback
+    if LC_ALL=C PATH="$PATH:/sbin:/usr/sbin" ldconfig -p 2>/dev/null | grep -q "[[:space:]]libGLESv2\.so\.2 (libc6,$abi[,)]"; then
+      [ -n "$abi" ] && gles=none
     else
-      exec 8<"$root/gles/fallback"
+      dirs=${LD_LIBRARY_PATH:-}
+      if [ -n "$triplet" ] && ! LC_ALL=C PATH="$PATH:/sbin:/usr/sbin" ldconfig -p >/dev/null 2>&1; then
+        dirs="$dirs:/usr/lib/$triplet:/lib/$triplet:/usr/lib64:/lib64"
+      fi
+      set -f
+      ifs=$IFS
+      IFS=:
+      for dir in $dirs; do
+        if [ -n "$dir" ] && [ -e "$dir/libGLESv2.so.2" ]; then gles=none; break; fi
+      done
+      IFS=$ifs
+      set +f
     fi
+    exec 8<"$root/gles/$gles"
   fi
 fi
 "$app" "$@"
