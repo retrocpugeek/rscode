@@ -10,8 +10,7 @@ use gpui::{AnyElement, Context, CursorStyle, EntityId, Entity, MouseButton, Mous
 
 use super::Group;
 use crate::workbench::Workbench;
-use crate::workbench::layout::{Part, Position};
-use crate::workbench::part_view::CachedPart;
+use crate::workbench::layout::Position;
 
 /// terminalGroup.ts `Constants.SplitPaneMinSize`.
 const MINIMUM_WIDTH: f32 = 80.;
@@ -20,13 +19,14 @@ const MINIMUM_WIDTH: f32 = 80.;
 pub(super) struct PaneSash {
     hovered: Option<usize>,
     hover: Option<Task<()>>,
-    drag: Option<Drag>,
+    pub(super) drag: Option<Drag>,
     /// The painted width of the group's panes, 0 before the first paint.
     pub(super) width: Rc<Cell<f32>>,
 }
 
-struct Drag {
-    group: usize,
+pub(super) struct Drag {
+    /// The panes the press landed on. The group is found by them: its index moves when another group goes.
+    panes: Vec<u32>,
     index: usize,
     /// Where the pointer pressed the sash.
     from: f32,
@@ -35,9 +35,45 @@ struct Drag {
     px_per_weight: f32,
 }
 
-/// The panes' flex weights: equal until a sash moves them, and again after the group's panes change.
-pub(super) fn weights(group: &Group) -> Vec<f32> {
-    if group.weights.len() == group.instances.len() { group.weights.clone() } else { vec![1.; group.instances.len()] }
+/// The panes' flex weights as painted at `width`: equal until a sash moves them, and again after the group's panes
+/// change. A pane never shows narrower than `MINIMUM_WIDTH` (see `fit_minimums`).
+pub(super) fn weights(group: &Group, width: f32) -> Vec<f32> {
+    let weights = if group.weights.len() == group.instances.len() { group.weights.clone() } else { vec![1.; group.instances.len()] };
+    fit_minimums(weights, width)
+}
+
+/// `SplitView`'s minimum sizes at `width`: a pane the weights would show narrower than `MINIMUM_WIDTH` takes the
+/// minimum, and the others share what is left by their weights. When the panes cannot all keep the minimum they stand
+/// equal, as `SplitView` does not lay them out below it.
+fn fit_minimums(weights: Vec<f32>, width: f32) -> Vec<f32> {
+    let count = weights.len();
+    let total: f32 = weights.iter().sum();
+    if count < 2 || width <= 0. {
+        return weights;
+    }
+    if count as f32 * MINIMUM_WIDTH > width {
+        return vec![1.; count];
+    }
+    let minimum = MINIMUM_WIDTH * total / width;
+    let mut fixed = vec![false; count];
+    loop {
+        let fixed_count = fixed.iter().filter(|&&fixed| fixed).count() as f32;
+        if fixed_count == count as f32 {
+            return vec![minimum; count];
+        }
+        let free: f32 = weights.iter().zip(&fixed).filter(|(_, fixed)| !**fixed).map(|(weight, _)| weight).sum();
+        let scale = (total - fixed_count * minimum) / free;
+        let mut clamped = false;
+        for (weight, fixed) in weights.iter().zip(fixed.iter_mut()) {
+            if !*fixed && weight * scale < minimum {
+                *fixed = true;
+                clamped = true;
+            }
+        }
+        if !clamped {
+            return weights.iter().zip(&fixed).map(|(&weight, &fixed)| if fixed { minimum } else { weight * scale }).collect();
+        }
+    }
 }
 
 /// The two weights a drag from `start` gives the panes beside sash `index` when the pointer moved `delta` pixels, or
@@ -84,21 +120,21 @@ impl Workbench {
         if horizontal_key != panel.is_horizontal() {
             let shrink = matches!((panel, direction), (Position::Left, Direction::Left) | (Position::Right, Direction::Right) | (Position::Bottom, Direction::Down) | (Position::Top, Direction::Up));
             self.resize_panel(if shrink { -amount } else { amount }, cx);
-        } else if horizontal_key {
-            self.resize_terminal_pane_split(group_index, direction, amount, cx);
+        } else if horizontal_key && self.resize_terminal_pane_split(group_index, direction, amount) {
+            self.notify_terminal_parts(id, cx);
         }
     }
 
     /// `SplitPaneContainer.resizePane`: the active pane grows by `amount` toward `direction`, and the pane beside it
-    /// (the right one, or the left one for the last pane) gives it up, each keeping `SplitPaneMinSize`.
-    fn resize_terminal_pane_split(&mut self, group_index: usize, direction: Direction, amount: f32, cx: &mut Context<Self>) {
-        let part = self.part_views.get(&CachedPart::Grid(Part::Panel)).map(|panel| panel.entity_id());
+    /// (the right one, or the left one for the last pane) gives it up, each keeping `SplitPaneMinSize`. Answers whether
+    /// the weights changed.
+    fn resize_terminal_pane_split(&mut self, group_index: usize, direction: Direction, amount: f32) -> bool {
         let view = &mut self.terminal_view;
         let width = view.pane_sash.width.get();
-        let Some(current) = view.groups.get_mut(group_index) else { return };
-        let start = weights(current);
+        let Some(current) = view.groups.get_mut(group_index) else { return false };
+        let start = weights(current, width);
         if start.len() <= 1 || width == 0. {
-            return;
+            return false;
         }
         let last = start.len() - 1;
         let index = current.active;
@@ -109,19 +145,16 @@ impl Workbench {
         } else {
             (index - 1, if direction == Direction::Left { -amount } else { amount })
         };
-        if let Some(weights) = dragged_weights(&start, pair, delta, px_per_weight) {
-            current.weights = weights;
-            if let Some(part) = part {
-                gpui::App::notify(cx, part);
-            }
-        }
+        let Some(weights) = dragged_weights(&start, pair, delta, px_per_weight) else { return false };
+        current.weights = weights;
+        true
     }
 }
 
 impl Workbench {
     /// The sashes between the active group's panes, each at the boundary its weights put it.
     pub(super) fn terminal_pane_sashes(&self, group: &Group, part: EntityId, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let weights = weights(group);
+        let weights = weights(group, self.terminal_view.pane_sash.width.get());
         let total: f32 = weights.iter().sum();
         let mut before = 0.;
         let mut sashes = Vec::new();
@@ -178,18 +211,15 @@ impl Workbench {
     /// A press on a sash: a double click gives the panes equal widths, any other press starts a drag.
     fn start_terminal_pane_drag(&mut self, index: usize, event: &MouseDownEvent, part: EntityId, cx: &mut Context<Self>) {
         let view = &mut self.terminal_view;
-        let group = view.active_group;
-        let Some(current) = view.groups.get_mut(group) else { return };
-        let start = weights(current);
+        let width = view.pane_sash.width.get();
+        let Some(current) = view.groups.get_mut(view.active_group) else { return };
         if event.click_count == 2 {
             current.weights.clear();
             view.pane_sash.drag = None;
-        } else {
-            let width = view.pane_sash.width.get();
-            if width > 0. {
-                let px_per_weight = width / start.iter().sum::<f32>();
-                view.pane_sash.drag = Some(Drag { group, index, from: f32::from(event.position.x), start, px_per_weight });
-            }
+        } else if width > 0. {
+            let start = weights(current, width);
+            let px_per_weight = width / start.iter().sum::<f32>();
+            view.pane_sash.drag = Some(Drag { panes: current.instances.clone(), index, from: f32::from(event.position.x), start, px_per_weight });
         }
         gpui::App::notify(cx, part);
     }
@@ -214,13 +244,16 @@ pub(super) fn track_terminal_pane_sash(workbench: Entity<Workbench>, part: Entit
             cx.stop_propagation();
             let view = &mut workbench.terminal_view;
             let Some(drag) = &view.pane_sash.drag else { return };
+            // The drag belongs to the group of its panes: when a split, a closed pane or a moved terminal changed them, it ends.
+            let Some(group) = view.groups.iter().position(|group| group.instances == drag.panes) else {
+                view.pane_sash.drag = None;
+                gpui::App::notify(cx, part);
+                return;
+            };
             let delta = f32::from(event.position.x) - drag.from;
             let Some(weights) = dragged_weights(&drag.start, drag.index, delta, drag.px_per_weight) else { return };
-            let group = drag.group;
-            if let Some(current) = view.groups.get_mut(group) {
-                current.weights = weights;
-                gpui::App::notify(cx, part);
-            }
+            view.groups[group].weights = weights;
+            gpui::App::notify(cx, part);
         });
     });
     window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
@@ -263,5 +296,18 @@ mod tests {
         assert!((weights[1] - (2. - minimum)).abs() < 1e-5);
         // Two panes that cannot both keep 80px give no drag.
         assert_eq!(dragged_weights(&[0.1, 0.1], 0, 5., 400.), None);
+    }
+
+    #[test]
+    fn the_minimum_holds_when_the_width_shrinks() {
+        // 300px over weights 1, 0.1, 1: the middle pane would show 14px, so it takes 80px and the others share the rest.
+        let weights = fit_minimums(vec![1., 0.1, 1.], 300.);
+        let per_weight = 300. / 2.1;
+        assert!(weights.iter().all(|weight| weight * per_weight >= MINIMUM_WIDTH - 1e-3));
+        assert!((weights[1] * per_weight - MINIMUM_WIDTH).abs() < 1e-3);
+        assert!((weights.iter().sum::<f32>() - 2.1).abs() < 1e-4);
+        // Three panes that cannot all keep 80px stand equal, and a window with room for them keeps its weights.
+        assert_eq!(fit_minimums(vec![1., 0.1, 1.], 200.), vec![1., 1., 1.]);
+        assert_eq!(fit_minimums(vec![1., 2.], 800.), vec![1., 2.]);
     }
 }

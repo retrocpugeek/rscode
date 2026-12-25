@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, Context, CursorStyle, DispatchPhase, Div, ElementId, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Size,
+    AnyElement, App, Context, CursorStyle, DispatchPhase, Div, ElementId, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Size,
     StatefulInteractiveElement, Styled, Task, Window, canvas, div, prelude::FluentBuilder, px,
 };
 use serde_json::{Value, json};
@@ -25,6 +25,8 @@ const SASH_HOVER_DELAY: f64 = 300.;
 const SASH_SIZE: f32 = 4.;
 /// sash.css `.monaco-sash:before`: `transition: background-color 0.1s ease-out`.
 const SASH_HIGHLIGHT_TRANSITION: Duration = Duration::from_millis(100);
+/// How long the resize keys must rest before the part sizes are stored.
+const LAYOUT_STORE_DELAY: Duration = Duration::from_millis(300);
 /// `LayoutStateModel.STORAGE_PREFIX`.
 const STORAGE_PREFIX: &str = "workbench.";
 /// `LayoutStateKeys` of the panel's place: position in workspace storage, alignment in profile storage.
@@ -49,6 +51,8 @@ pub(super) struct PartGrid {
     /// a mouse move; the timer and the last pointer position.
     grippers_hidden: bool,
     grippers_timer: Option<Task<()>>,
+    /// The pending write of the panel size after resize keys (`resize_panel`); each key restarts the wait.
+    layout_store: Option<Task<()>>,
     last_pointer: Option<gpui::Point<Pixels>>,
     /// The main part's visible editors (each grid group's active editor) at the last editor change; `None` until the
     /// first one, as layout.ts listens only after `whenRestored`.
@@ -304,13 +308,16 @@ impl Workbench {
         }
     }
 
-    /// `layoutService.resizePart` of the panel: the edge moves by `change` px, and the size is stored as a sash
-    /// release stores it. The grid clamps it to the panel's limits.
+    /// `layoutService.resizePart` of the panel: the edge moves by `change` px. The grid clamps it to the panel's
+    /// limits. The size is stored as a sash release stores it, once the keys stop: a write per key is off the key path.
     pub(super) fn resize_panel(&mut self, change: f32, cx: &mut Context<Self>) {
         let Some(grid) = self.part_grid.grid.as_mut() else { return };
         let size = grid.size(Part::Panel) + change;
         grid.resize(Part::Panel, size);
-        self.store_part_layout();
+        self.part_grid.layout_store = Some(cx.spawn(async move |workbench, cx| {
+            cx.background_executor().timer(LAYOUT_STORE_DELAY).await;
+            let _ = workbench.update(cx, |workbench, cx| workbench.store_part_layout(cx));
+        }));
         cx.notify();
     }
 
@@ -528,17 +535,31 @@ impl Workbench {
 
     /// `saveState`'s part sizes, a hidden part's the size it comes back at, and the visibility a sash snapped
     /// (`onDidVisibilityChange`). Upstream saves the sizes on shutdown only; the port saves them after each sash drag,
-    /// as its storage writes synchronously and the app can exit without a shutdown phase.
-    fn store_part_layout(&self) {
+    /// as its storage writes synchronously and the app can exit without a shutdown phase. The values are read here and
+    /// written on a background thread, so the main thread never waits on the storage's lock or its file.
+    fn store_part_layout(&self, cx: &App) {
         let grid = self.part_grid.grid.as_ref().expect("a sash drags in the grid");
-        let mut profile = self.profile_storage.lock().unwrap();
-        for (key, part) in [("sideBar.size", Part::SideBar), ("panel.size", Part::Panel), ("auxiliaryBar.size", Part::AuxiliaryBar)] {
-            profile.set(&format!("{STORAGE_PREFIX}{key}"), (grid.size(part).round() as i64).to_string());
-        }
-        let mut workspace = self.workspace_storage.lock().unwrap();
-        for part in [Part::SideBar, Part::Panel, Part::AuxiliaryBar] {
-            workspace.set(&format!("{STORAGE_PREFIX}{}", hidden_key(part)), (!grid.is_visible(part)).to_string());
-        }
+        let profile: Vec<(String, String)> = [("sideBar.size", Part::SideBar), ("panel.size", Part::Panel), ("auxiliaryBar.size", Part::AuxiliaryBar)]
+            .into_iter()
+            .map(|(key, part)| (format!("{STORAGE_PREFIX}{key}"), (grid.size(part).round() as i64).to_string()))
+            .collect();
+        let workspace: Vec<(String, String)> = [Part::SideBar, Part::Panel, Part::AuxiliaryBar]
+            .into_iter()
+            .map(|part| (format!("{STORAGE_PREFIX}{}", hidden_key(part)), (!grid.is_visible(part)).to_string()))
+            .collect();
+        let (profile_storage, workspace_storage) = (self.profile_storage.clone(), self.workspace_storage.clone());
+        cx.background_executor()
+            .spawn(async move {
+                let mut profile_storage = profile_storage.lock().unwrap();
+                for (key, value) in profile {
+                    profile_storage.set(&key, value);
+                }
+                let mut workspace_storage = workspace_storage.lock().unwrap();
+                for (key, value) in workspace {
+                    workspace_storage.set(&key, value);
+                }
+            })
+            .detach();
     }
 
     /// The grid's middle row for a window of `viewport`: every part where the grid puts it, inside its card margins,
@@ -759,7 +780,7 @@ impl Workbench {
                     }
                     released.update(cx, |workbench, cx| {
                         workbench.part_grid.grid.as_mut().expect("a sash drags in the grid").end_sash_drag();
-                        workbench.store_part_layout();
+                        workbench.store_part_layout(cx);
                         cx.notify();
                     });
                 });

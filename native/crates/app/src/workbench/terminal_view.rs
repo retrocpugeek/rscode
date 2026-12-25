@@ -2242,7 +2242,8 @@ impl Workbench {
         let mut panes = div().relative().flex_1().min_w_0().h_full().flex();
         if let Some(group) = view.groups.get(view.active_group) {
             let part = window.current_view();
-            for ((index, &id), weight) in group.instances.iter().enumerate().zip(pane_sash::weights(group)) {
+            let weights = pane_sash::weights(group, view.pane_sash.width.get());
+            for ((index, &id), weight) in group.instances.iter().enumerate().zip(weights) {
                 panes = panes.child(self.terminal_pane_weighted(id, index > 0, border, weight, cx));
             }
             panes = panes.child(pane_sash::pane_sash_tracker(cx.entity(), view.pane_sash.width.clone(), part)).children(self.terminal_pane_sashes(group, part, cx));

@@ -150,7 +150,7 @@ impl Workbench {
         self.part_grid.grid = Some(Grid::new(width, height, sizes, arrangement, is_visible));
         self.part_grid.hovered = None;
         self.part_grid.hover = None;
-        self.store_part_layout();
+        self.store_part_layout(cx);
 
         for (part, id) in [(Part::SideBar, &state.side_bar.view_container), (Part::Panel, &state.panel.view_container), (Part::AuxiliaryBar, &state.auxiliary_bar.view_container)] {
             if let Some(id) = id.as_deref().filter(|id| self.is_part_visible(part) && self.part_shows_container(part, id)) {

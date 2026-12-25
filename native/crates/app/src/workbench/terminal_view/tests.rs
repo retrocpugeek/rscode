@@ -1608,6 +1608,30 @@ fn dragging_a_pane_sash_moves_its_neighbours_and_a_double_click_distributes_them
     assert!(distributed.iter().all(|width| (width - equal[0]).abs() < 1.), "a double click gives equal panes again: {distributed:?}");
 }
 
+/// A split that lands while a sash is held changes the group's panes, so the drag ends and the move that follows
+/// writes nothing into the group.
+#[gpui::test]
+fn a_pane_sash_drag_ends_when_a_split_changes_its_panes(cx: &mut gpui::TestAppContext) {
+    let (workbench, cx) = workbench_with_terminals(1, cx);
+    cx.simulate_resize(size(px(1800.), px(768.)));
+    workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("workbench.action.terminal.split", Vec::new(), window, cx));
+    cx.run_until_parked();
+    let from = cx.debug_bounds("terminal-pane-sash-0").unwrap().center();
+    cx.simulate_mouse_down(from, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(workbench.read_with(cx, |workbench, _| workbench.terminal_view.pane_sash.drag.is_some()), "the press starts a drag");
+
+    workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("workbench.action.terminal.split", Vec::new(), window, cx));
+    cx.run_until_parked();
+    let to = from + gpui::point(px(50.), px(0.));
+    cx.simulate_mouse_move(to, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(workbench.read_with(cx, |workbench, _| workbench.terminal_view.pane_sash.drag.is_none()), "the split ends the drag");
+    workbench.read_with(cx, |workbench, _| assert!(workbench.terminal_view.groups.iter().all(|group| group.weights.is_empty())));
+    cx.simulate_mouse_up(to, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+}
+
 /// terminalGroup.ts `resizePane`: Left and Right move the active pane's boundary in the split by four cells, the last
 /// pane's edge toward its left neighbor, and Up and Down resize the panel at the bottom by four cell heights.
 #[gpui::test]
