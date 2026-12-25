@@ -1607,3 +1607,40 @@ fn dragging_a_pane_sash_moves_its_neighbours_and_a_double_click_distributes_them
     let distributed = pane_widths(&ids, &workbench, cx);
     assert!(distributed.iter().all(|width| (width - equal[0]).abs() < 1.), "a double click gives equal panes again: {distributed:?}");
 }
+
+/// terminalGroup.ts `resizePane`: Left and Right move the active pane's boundary in the split by four cells, the last
+/// pane's edge toward its left neighbor, and Up and Down resize the panel at the bottom by four cell heights.
+#[gpui::test]
+fn the_resize_keys_move_the_active_pane_edge_and_the_panel_by_four_cells(cx: &mut gpui::TestAppContext) {
+    use crate::workbench::layout::Part;
+    let (workbench, cx) = workbench_with_terminals(1, cx);
+    cx.simulate_resize(size(px(1800.), px(768.)));
+    workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("workbench.action.terminal.split", Vec::new(), window, cx));
+    cx.run_until_parked();
+    let ids = workbench.update(cx, |workbench, _| workbench.terminal_view.group_instances()[0].clone());
+    assert_eq!(ids.len(), 2);
+    let active = workbench.read_with(cx, |workbench, _| workbench.terminal_view.active_instance_id().unwrap());
+    assert_eq!(active, ids[1], "the new pane is active after the split");
+    let metrics = workbench.read_with(cx, |workbench, _| workbench.terminal_view.pane_metrics(active).unwrap());
+    let panel = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.part_grid.grid.as_ref().unwrap().size(Part::Panel));
+    let run = |command: &'static str, cx: &mut gpui::VisualTestContext| {
+        workbench.update_in(cx, |workbench, window, cx| workbench.execute_command(command, Vec::new(), window, cx));
+        cx.run_until_parked();
+    };
+
+    let before = pane_widths(&ids, &workbench, cx);
+    let amount = 4. * metrics.cell_width;
+    run("workbench.action.terminal.resizePaneLeft", cx);
+    let grown = pane_widths(&ids, &workbench, cx);
+    assert!((grown[1] - (before[1] + amount)).abs() < 1., "Left grows the active last pane: {grown:?}");
+    assert!((grown[0] - (before[0] - amount)).abs() < 1., "its left neighbor gives the width up: {grown:?}");
+    run("workbench.action.terminal.resizePaneRight", cx);
+    let back = pane_widths(&ids, &workbench, cx);
+    assert!((back[1] - before[1]).abs() < 1., "Right takes the four cells back: {back:?}");
+
+    let height = panel(cx);
+    run("workbench.action.terminal.resizePaneUp", cx);
+    assert!((panel(cx) - (height + 4. * metrics.cell_height)).abs() < 1., "Up grows the panel at the bottom");
+    run("workbench.action.terminal.resizePaneDown", cx);
+    assert!((panel(cx) - height).abs() < 1., "Down, toward the bottom edge, shrinks it back");
+}

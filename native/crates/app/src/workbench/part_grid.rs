@@ -304,6 +304,16 @@ impl Workbench {
         }
     }
 
+    /// `layoutService.resizePart` of the panel: the edge moves by `change` px, and the size is stored as a sash
+    /// release stores it. The grid clamps it to the panel's limits.
+    pub(super) fn resize_panel(&mut self, change: f32, cx: &mut Context<Self>) {
+        let Some(grid) = self.part_grid.grid.as_mut() else { return };
+        let size = grid.size(Part::Panel) + change;
+        grid.resize(Part::Panel, size);
+        self.store_part_layout();
+        cx.notify();
+    }
+
     /// `toggleMaximizedPanel`: hides the editor, keeping the panel's size to come back at.
     pub(super) fn toggle_maximized_panel(&mut self, cx: &mut Context<Self>) {
         let Some(grid) = self.part_grid.grid.as_ref() else { return };
