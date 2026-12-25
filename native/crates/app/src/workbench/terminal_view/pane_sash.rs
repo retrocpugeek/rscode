@@ -10,6 +10,8 @@ use gpui::{AnyElement, Context, CursorStyle, EntityId, Entity, MouseButton, Mous
 
 use super::Group;
 use crate::workbench::Workbench;
+use crate::workbench::layout::{Part, Position};
+use crate::workbench::part_view::CachedPart;
 
 /// terminalGroup.ts `Constants.SplitPaneMinSize`.
 const MINIMUM_WIDTH: f32 = 80.;
@@ -51,6 +53,69 @@ fn dragged_weights(start: &[f32], index: usize, delta: f32, px_per_weight: f32) 
     weights[index] = first;
     weights[index + 1] = pair - first;
     Some(weights)
+}
+
+/// terminal.ts `Direction`: the keys of `workbench.action.terminal.resizePane*`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// terminalGroup.ts `Constants.ResizePartCellCount`: a keyboard resize moves an edge by this many cells.
+const RESIZE_CELL_COUNT: f32 = 4.;
+
+impl Workbench {
+    /// terminalGroup.ts `resizePane`. The keys across the panel's axis resize the panel (`layoutService.resizePart`),
+    /// shrinking it when they point at its edge. The keys along it move the boundary of the active pane, which is
+    /// the split's only axis here: the panes stand side by side. Up and Down in a split with the panel at a side
+    /// would resize a vertical stack, which the port does not lay out.
+    pub(super) fn resize_terminal_pane(&mut self, direction: Direction, cx: &mut Context<Self>) {
+        let view = &self.terminal_view;
+        let group_index = view.active_group;
+        let Some(group) = view.groups.get(group_index) else { return };
+        let Some(&id) = group.instances.get(group.active) else { return };
+        let Some(metrics) = view.pane_metrics(id) else { return };
+        let horizontal_key = matches!(direction, Direction::Left | Direction::Right);
+        let panel = self.arrangement().panel;
+        let amount = RESIZE_CELL_COUNT * if horizontal_key { metrics.cell_width } else { metrics.cell_height };
+        if horizontal_key != panel.is_horizontal() {
+            let shrink = matches!((panel, direction), (Position::Left, Direction::Left) | (Position::Right, Direction::Right) | (Position::Bottom, Direction::Down) | (Position::Top, Direction::Up));
+            self.resize_panel(if shrink { -amount } else { amount }, cx);
+        } else if horizontal_key {
+            self.resize_terminal_pane_split(group_index, direction, amount, cx);
+        }
+    }
+
+    /// `SplitPaneContainer.resizePane`: the active pane grows by `amount` toward `direction`, and the pane beside it
+    /// (the right one, or the left one for the last pane) gives it up, each keeping `SplitPaneMinSize`.
+    fn resize_terminal_pane_split(&mut self, group_index: usize, direction: Direction, amount: f32, cx: &mut Context<Self>) {
+        let part = self.part_views.get(&CachedPart::Grid(Part::Panel)).map(|panel| panel.entity_id());
+        let view = &mut self.terminal_view;
+        let width = view.pane_sash.width.get();
+        let Some(current) = view.groups.get_mut(group_index) else { return };
+        let start = weights(current);
+        if start.len() <= 1 || width == 0. {
+            return;
+        }
+        let last = start.len() - 1;
+        let index = current.active;
+        let px_per_weight = width / start.iter().sum::<f32>();
+        // The sash between the pair moves by `delta` pixels, toward the pane that grows.
+        let (pair, delta) = if index != last {
+            (index, if direction == Direction::Right { amount } else { -amount })
+        } else {
+            (index - 1, if direction == Direction::Left { -amount } else { amount })
+        };
+        if let Some(weights) = dragged_weights(&start, pair, delta, px_per_weight) {
+            current.weights = weights;
+            if let Some(part) = part {
+                gpui::App::notify(cx, part);
+            }
+        }
+    }
 }
 
 impl Workbench {

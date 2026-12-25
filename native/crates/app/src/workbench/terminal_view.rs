@@ -737,6 +737,17 @@ impl Workbench {
                 Outcome::done()
             });
         }
+        for (command, direction) in [
+            ("workbench.action.terminal.resizePaneLeft", pane_sash::Direction::Left),
+            ("workbench.action.terminal.resizePaneRight", pane_sash::Direction::Right),
+            ("workbench.action.terminal.resizePaneUp", pane_sash::Direction::Up),
+            ("workbench.action.terminal.resizePaneDown", pane_sash::Direction::Down),
+        ] {
+            self.commands.register(command, move |workbench, _, _, cx| {
+                workbench.resize_terminal_pane(direction, cx);
+                Outcome::done()
+            });
+        }
         for (command, step) in [("workbench.action.terminal.focusNextPane", 1), ("workbench.action.terminal.focusPreviousPane", -1)] {
             self.commands.register(command, move |workbench, _, window, cx| {
                 let view = &mut workbench.terminal_view;
