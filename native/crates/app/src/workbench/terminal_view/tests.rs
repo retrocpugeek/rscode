@@ -1561,3 +1561,49 @@ fn the_focused_terminal_tells_its_shell_integration_and_shell_type(cx: &mut gpui
     cx.run_until_parked();
     assert_eq!(keys(true, Some("zsh"), cx), (Some(serde_json::json!(false)), Some(serde_json::json!("zsh"))));
 }
+
+fn pane_widths(ids: &[u32], workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext) -> Vec<f32> {
+    workbench.read_with(cx, |workbench, _| ids.iter().map(|id| f32::from(workbench.terminal_view.pane_bounds[id].size.width)).collect())
+}
+
+/// terminalGroup.ts `SplitPaneContainer`: a sash moves the boundary of the two panes beside it, neither goes under
+/// `SplitPaneMinSize` (80px), and a double click gives every pane the same width again.
+#[gpui::test]
+fn dragging_a_pane_sash_moves_its_neighbours_and_a_double_click_distributes_them(cx: &mut gpui::TestAppContext) {
+    let (workbench, cx) = workbench_with_terminals(1, cx);
+    cx.simulate_resize(size(px(1800.), px(768.)));
+    workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("workbench.action.terminal.split", Vec::new(), window, cx));
+    cx.run_until_parked();
+    workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("workbench.action.terminal.split", Vec::new(), window, cx));
+    cx.run_until_parked();
+    let ids = workbench.update(cx, |workbench, _| workbench.terminal_view.group_instances()[0].clone());
+    assert_eq!(ids.len(), 3);
+
+    let equal = pane_widths(&ids, &workbench, cx);
+    assert!(equal.iter().all(|width| (width - equal[0]).abs() < 1.), "three split panes start equal: {equal:?}");
+
+    let drag = |by: f32, cx: &mut gpui::VisualTestContext| {
+        let from = cx.debug_bounds("terminal-pane-sash-0").unwrap().center();
+        let to = from + gpui::point(px(by), px(0.));
+        cx.simulate_mouse_down(from, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_move(to, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(to, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.run_until_parked();
+    };
+    drag(100., cx);
+    let moved = pane_widths(&ids, &workbench, cx);
+    assert!((moved[0] - (equal[0] + 100.)).abs() < 1., "the first pane takes the drag: {moved:?}");
+    assert!((moved[1] - (equal[1] - 100.)).abs() < 1., "the second pane gives it up: {moved:?}");
+    assert!((moved[2] - equal[2]).abs() < 1., "the third pane is untouched: {moved:?}");
+
+    drag(-10_000., cx);
+    let minimum = pane_widths(&ids, &workbench, cx);
+    assert!((minimum[0] - 80.).abs() < 1., "a pane stops at 80px: {minimum:?}");
+
+    let from = cx.debug_bounds("terminal-pane-sash-0").unwrap().center();
+    cx.simulate_event(gpui::MouseDownEvent { position: from, modifiers: gpui::Modifiers::none(), button: gpui::MouseButton::Left, click_count: 2, first_mouse: false });
+    cx.simulate_mouse_up(from, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+    let distributed = pane_widths(&ids, &workbench, cx);
+    assert!(distributed.iter().all(|width| (width - equal[0]).abs() < 1.), "a double click gives equal panes again: {distributed:?}");
+}

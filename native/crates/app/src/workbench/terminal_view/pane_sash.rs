@@ -1,0 +1,202 @@
+//! The sashes between split terminals (terminalGroup.ts `SplitPaneContainer` and its `SplitView`): dragging one moves
+//! the boundary of the two panes beside it, no pane goes under `SplitPaneMinSize`, and a double click gives every pane
+//! the same width. The sizes are flex weights kept with the group; a split or a closed pane resets them to equal, as
+//! `Sizing.Distribute` does.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use gpui::{AnyElement, Context, CursorStyle, EntityId, Entity, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Task, Window, canvas, div, prelude::*, px, relative};
+
+use super::Group;
+use crate::workbench::Workbench;
+
+/// terminalGroup.ts `Constants.SplitPaneMinSize`.
+const MINIMUM_WIDTH: f32 = 80.;
+
+#[derive(Default)]
+pub(super) struct PaneSash {
+    hovered: Option<usize>,
+    hover: Option<Task<()>>,
+    drag: Option<Drag>,
+    /// The painted width of the group's panes, 0 before the first paint.
+    pub(super) width: Rc<Cell<f32>>,
+}
+
+struct Drag {
+    group: usize,
+    index: usize,
+    /// Where the pointer pressed the sash.
+    from: f32,
+    /// The weights when the press landed, and the pixels one weight takes then.
+    start: Vec<f32>,
+    px_per_weight: f32,
+}
+
+/// The panes' flex weights: equal until a sash moves them, and again after the group's panes change.
+pub(super) fn weights(group: &Group) -> Vec<f32> {
+    if group.weights.len() == group.instances.len() { group.weights.clone() } else { vec![1.; group.instances.len()] }
+}
+
+/// The two weights a drag from `start` gives the panes beside sash `index` when the pointer moved `delta` pixels, or
+/// `None` when the panes have no room for both minimums.
+fn dragged_weights(start: &[f32], index: usize, delta: f32, px_per_weight: f32) -> Option<Vec<f32>> {
+    let pair = start[index] + start[index + 1];
+    let minimum = MINIMUM_WIDTH / px_per_weight;
+    if pair < 2. * minimum {
+        return None;
+    }
+    let first = (start[index] + delta / px_per_weight).clamp(minimum, pair - minimum);
+    let mut weights = start.to_vec();
+    weights[index] = first;
+    weights[index + 1] = pair - first;
+    Some(weights)
+}
+
+impl Workbench {
+    /// The sashes between the active group's panes, each at the boundary its weights put it.
+    pub(super) fn terminal_pane_sashes(&self, group: &Group, part: EntityId, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let weights = weights(group);
+        let total: f32 = weights.iter().sum();
+        let mut before = 0.;
+        let mut sashes = Vec::new();
+        for index in 0..weights.len().saturating_sub(1) {
+            before += weights[index];
+            sashes.push(self.terminal_pane_sash(index, before / total, part, cx));
+        }
+        sashes
+    }
+
+    /// The sash after pane `index`, at `at` of the panes' width.
+    fn terminal_pane_sash(&self, index: usize, at: f32, part: EntityId, cx: &mut Context<Self>) -> AnyElement {
+        let sash = &self.terminal_view.pane_sash;
+        let (size, hover_size) = (self.sash_size(), self.sash_hover_size());
+        let highlight = div().absolute().top_0().bottom_0().left(px((size - hover_size) / 2.)).w(px(hover_size));
+        let active = sash.hovered == Some(index) || sash.drag.as_ref().is_some_and(|drag| drag.index == index);
+        div()
+            .id(("terminal-pane-sash", index))
+            .occlude()
+            .debug_selector(move || format!("terminal-pane-sash-{index}").into())
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(relative(at))
+            .ml(px(-size / 2.))
+            .w(px(size))
+            .children(self.sash_highlight(("terminal-pane-sash", index), active, highlight))
+            .cursor(CursorStyle::ResizeColumn)
+            .on_hover(cx.listener(move |workbench, hovered: &bool, window, cx| {
+                let delay = workbench.sash_hover_delay();
+                let sash = &mut workbench.terminal_view.pane_sash;
+                sash.hovered = None;
+                sash.hover = hovered.then(|| {
+                    cx.spawn_in(window, async move |workbench, cx| {
+                        cx.background_executor().timer(delay).await;
+                        let _ = workbench.update(cx, move |workbench, cx| {
+                            workbench.terminal_view.pane_sash.hovered = Some(index);
+                            gpui::App::notify(cx, part);
+                        });
+                    })
+                });
+                gpui::App::notify(cx, part);
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |workbench, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    workbench.start_terminal_pane_drag(index, event, part, cx);
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// A press on a sash: a double click gives the panes equal widths, any other press starts a drag.
+    fn start_terminal_pane_drag(&mut self, index: usize, event: &MouseDownEvent, part: EntityId, cx: &mut Context<Self>) {
+        let view = &mut self.terminal_view;
+        let group = view.active_group;
+        let Some(current) = view.groups.get_mut(group) else { return };
+        let start = weights(current);
+        if event.click_count == 2 {
+            current.weights.clear();
+            view.pane_sash.drag = None;
+        } else {
+            let width = view.pane_sash.width.get();
+            if width > 0. {
+                let px_per_weight = width / start.iter().sum::<f32>();
+                view.pane_sash.drag = Some(Drag { group, index, from: f32::from(event.position.x), start, px_per_weight });
+            }
+        }
+        gpui::App::notify(cx, part);
+    }
+}
+
+/// Listen on every painted group body. A press and release can both arrive before the next frame, so the rendered frame
+/// cannot tell us whether a sash is being dragged.
+pub(super) fn track_terminal_pane_sash(workbench: Entity<Workbench>, part: EntityId, window: &mut Window) {
+    let moved = workbench.clone();
+    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+        if !phase.capture() || moved.read(cx).terminal_view.pane_sash.drag.is_none() {
+            return;
+        }
+        moved.update(cx, |workbench, cx| {
+            if event.pressed_button != Some(MouseButton::Left) {
+                // A release while the view was hidden must not turn a later hover into a drag.
+                workbench.terminal_view.pane_sash.drag = None;
+                gpui::App::notify(cx, part);
+                return;
+            }
+            // SplitView takes the pointer during the drag: a mouse-reporting program gets neither its motion nor its release.
+            cx.stop_propagation();
+            let view = &mut workbench.terminal_view;
+            let Some(drag) = &view.pane_sash.drag else { return };
+            let delta = f32::from(event.position.x) - drag.from;
+            let Some(weights) = dragged_weights(&drag.start, drag.index, delta, drag.px_per_weight) else { return };
+            let group = drag.group;
+            if let Some(current) = view.groups.get_mut(group) {
+                current.weights = weights;
+                gpui::App::notify(cx, part);
+            }
+        });
+    });
+    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+        if !phase.capture() || event.button != MouseButton::Left || workbench.read(cx).terminal_view.pane_sash.drag.is_none() {
+            return;
+        }
+        cx.stop_propagation();
+        workbench.update(cx, |workbench, cx| {
+            workbench.terminal_view.pane_sash.drag = None;
+            gpui::App::notify(cx, part);
+        });
+    });
+}
+
+/// Records the group's painted width for the sashes' drags, and listens for them.
+pub(super) fn pane_sash_tracker(workbench: Entity<Workbench>, width: Rc<Cell<f32>>, part: EntityId) -> impl IntoElement + use<> {
+    canvas(
+        move |bounds, _, _| width.set(f32::from(bounds.size.width)),
+        move |_, _, window, _| track_terminal_pane_sash(workbench, part, window),
+    )
+    .absolute()
+    .size_full()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_drag_moves_the_boundary_and_keeps_both_panes_above_the_minimum() {
+        // 800px over three equal panes: 266.67px each, so one weight is 800 / 3 px.
+        let start = [1., 1., 1.];
+        let ppw = 800. / 3.;
+        let moved = dragged_weights(&start, 0, 100., ppw).unwrap();
+        assert!((moved[0] - 1.375).abs() < 1e-5 && (moved[1] - 0.625).abs() < 1e-5 && moved[2] == 1.);
+        // Both neighbours stop at 80px.
+        let minimum = MINIMUM_WIDTH / ppw;
+        let weights = dragged_weights(&start, 0, -10_000., ppw).unwrap();
+        assert_eq!(weights[0], minimum);
+        assert!((weights[1] - (2. - minimum)).abs() < 1e-5);
+        // Two panes that cannot both keep 80px give no drag.
+        assert_eq!(dragged_weights(&[0.1, 0.1], 0, 5., 400.), None);
+    }
+}
