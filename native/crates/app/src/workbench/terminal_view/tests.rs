@@ -1895,6 +1895,7 @@ fn a_resized_panel_is_stored_before_its_position_is_applied_again(cx: &mut gpui:
     run_command(&workbench, "workbench.action.positionPanelBottom", cx);
     rest_the_resize_keys(cx);
     assert_eq!(stored_panel_size(&workbench, cx), size);
+    assert_eq!(panel_size(&workbench, cx), size, "the panel keeps the height the keys gave it");
 }
 
 /// The size the resize keys leave is stored when a part's sash is pressed: the unfinished drag is not stored for it.
@@ -2005,4 +2006,25 @@ fn a_pane_sash_drag_left_in_a_hidden_view_ends_at_a_press_elsewhere(cx: &mut gpu
     cx.run_until_parked();
     workbench.read_with(cx, |workbench, _| assert!(workbench.terminal_view.groups.iter().all(|group| group.weights.is_empty()), "no pane moved"));
     cx.simulate_mouse_up(at + gpui::point(px(120.), px(0.)), gpui::MouseButton::Left, gpui::Modifiers::none());
+}
+
+/// A sash release that leaves the panel maximized keeps the stored size: the maximized one is not the panel's own.
+#[gpui::test]
+fn a_sash_release_in_a_maximized_panel_keeps_the_stored_size(cx: &mut gpui::TestAppContext) {
+    use crate::workbench::layout::Part;
+    let (workbench, cx) = workbench_with_terminals(1, cx);
+    run_command(&workbench, "workbench.action.terminal.resizePaneUp", cx);
+    rest_the_resize_keys(cx);
+    let stored = stored_panel_size(&workbench, cx);
+    assert_eq!(stored, panel_size(&workbench, cx));
+    let [x, _, width, height] = workbench.read_with(cx, |workbench, _| workbench.part_grid.grid.as_ref().unwrap().part_bounds(Part::Editor).unwrap());
+    // The sash fills the 4px gap after the editor, below the 35px title bar; up to the title bar snaps the editor.
+    let sash = gpui::point(px(x + width / 2.), px(35. + height + 2.));
+    let to = gpui::point(px(x + width / 2.), px(40.));
+    cx.simulate_mouse_move(sash, None, gpui::Modifiers::none());
+    cx.simulate_mouse_down(sash, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_move(to, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_up(to, gpui::MouseButton::Left, gpui::Modifiers::none());
+    assert!(workbench.read_with(cx, |workbench, _| workbench.is_panel_maximized()));
+    assert_eq!(stored_panel_size(&workbench, cx), stored);
 }

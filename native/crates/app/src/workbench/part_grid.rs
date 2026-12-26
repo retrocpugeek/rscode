@@ -398,6 +398,8 @@ impl Workbench {
         let mut arrangement = grid.arrangement();
         let [_, _, width, height] = grid.part_bounds(Part::Panel).expect("shown above");
         let mut editor_hidden = !grid.is_visible(Part::Editor);
+        // The panel's own size while the editor shows: applying the position it has keeps it.
+        let kept = (position == arrangement.panel && !editor_hidden).then(|| grid.size(Part::Panel));
         if position != arrangement.panel && !editor_hidden {
             if position.is_horizontal() {
                 self.profile_storage.lock().unwrap().set(PANEL_LAST_WIDTH_KEY, (width.round() as i64).to_string());
@@ -413,7 +415,7 @@ impl Workbench {
         let panel_size = match (editor_hidden, position.is_horizontal()) {
             (true, true) => height,
             (true, false) => width,
-            (false, horizontal) => self.stored_panel_size(horizontal),
+            (false, horizontal) => kept.unwrap_or_else(|| self.stored_panel_size(horizontal)),
         };
         arrangement.panel = position;
         self.rearrange_parts(arrangement, panel_size);
@@ -574,10 +576,14 @@ impl Workbench {
     /// newer than the one the resize keys left waiting, which is dropped.
     fn store_part_layout(&mut self) {
         self.part_grid.layout_store = None;
+        // A maximized part shows no size of its own: its stored size stays.
+        let (panel_maximized, auxiliary_bar_maximized) = (self.is_panel_maximized(), self.is_auxiliary_bar_maximized());
         let grid = self.part_grid.grid.as_ref().expect("a sash drags in the grid");
         let mut profile = self.profile_storage.lock().unwrap();
-        for (key, part) in [("sideBar.size", Part::SideBar), ("panel.size", Part::Panel), ("auxiliaryBar.size", Part::AuxiliaryBar)] {
-            profile.set(&format!("{STORAGE_PREFIX}{key}"), (grid.size(part).round() as i64).to_string());
+        for (key, part, maximized) in [("sideBar.size", Part::SideBar, false), ("panel.size", Part::Panel, panel_maximized), ("auxiliaryBar.size", Part::AuxiliaryBar, auxiliary_bar_maximized)] {
+            if !maximized {
+                profile.set(&format!("{STORAGE_PREFIX}{key}"), (grid.size(part).round() as i64).to_string());
+            }
         }
         let mut workspace = self.workspace_storage.lock().unwrap();
         for part in [Part::SideBar, Part::Panel, Part::AuxiliaryBar] {

@@ -36,7 +36,7 @@ pub(super) struct Drag {
 }
 
 /// The panes' flex weights as painted at `width`: equal until a sash moves them, and again after the group's panes
-/// change. A pane never shows narrower than `MINIMUM_WIDTH` (see `fit_minimums`).
+/// change. A pane shows no narrower than `MINIMUM_WIDTH` while the width has room for every pane's (see `fit_minimums`).
 pub(super) fn weights(group: &Group, width: f32) -> Vec<f32> {
     let weights = if group.weights.len() == group.instances.len() { group.weights.clone() } else { vec![1.; group.instances.len()] };
     fit_minimums(weights, width)
