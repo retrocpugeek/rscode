@@ -224,6 +224,8 @@ impl Workbench {
         if event.click_count == 2 {
             current.weights.clear();
             view.pane_sash.drag = None;
+            // SplitView keeps the pointer until the release: a mouse-reporting program gets none without a press.
+            view.selecting = SelectionDrag::Canceled;
         } else if width > 0. && index + 1 < current.instances.len() {
             // The sash is the last frame's: a pane that closed since then can have taken it along.
             let start = weights(current, width);

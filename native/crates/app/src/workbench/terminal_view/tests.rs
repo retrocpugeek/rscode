@@ -1795,3 +1795,55 @@ fn a_resized_panel_is_stored_before_the_window_goes(cx: &mut gpui::TestAppContex
     cx.run_until_parked();
     assert_eq!(stored(cx), size(cx), "the resting keys write it");
 }
+
+/// A double click on a sash keeps the pointer until its release, as a drag does: no program gets the move or the release.
+#[gpui::test]
+fn the_release_of_a_pane_sash_double_click_reaches_no_program(cx: &mut gpui::TestAppContext) {
+    let (_, _, input, cx) = split_with_mouse_reports(cx);
+    let from = cx.debug_bounds("terminal-pane-sash-0").unwrap().center();
+    cx.simulate_mouse_down(from, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_up(from, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_event(gpui::MouseDownEvent { position: from, modifiers: gpui::Modifiers::none(), button: gpui::MouseButton::Left, click_count: 2, first_mouse: false });
+    cx.run_until_parked();
+    input.take();
+    let to = from + gpui::point(px(200.), px(0.));
+    cx.simulate_mouse_move(to, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_up(to, gpui::MouseButton::Left, gpui::Modifiers::none());
+    assert_eq!(input.take(), "", "the program saw no press, so it gets no move and no release");
+}
+
+/// The size the resize keys leave is stored before the panel is maximized, not the maximized one once they rest.
+#[gpui::test]
+fn a_resized_panel_is_stored_at_its_own_size_when_it_is_maximized_next(cx: &mut gpui::TestAppContext) {
+    use crate::workbench::layout::Part;
+    let (workbench, cx) = workbench_with_terminals(1, cx);
+    let run = |command: &'static str, cx: &mut gpui::VisualTestContext| workbench.update_in(cx, |workbench, window, cx| workbench.execute_command(command, Vec::new(), window, cx));
+    run("workbench.action.terminal.resizePaneUp", cx);
+    let size = workbench.read_with(cx, |workbench, _| (workbench.part_grid.grid.as_ref().unwrap().size(Part::Panel).round() as i64).to_string());
+    run("workbench.action.toggleMaximizedPanel", cx);
+    cx.run_until_parked();
+    assert!(workbench.read_with(cx, |workbench, _| workbench.is_panel_maximized()));
+    cx.executor().advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.profile_storage.lock().unwrap().get("workbench.panel.size").map(str::to_owned)), Some(size));
+}
+
+/// The size the resize keys leave is stored in the profile they ran in, when another profile's storage comes next.
+#[gpui::test]
+fn a_resized_panel_is_stored_in_the_profile_it_was_resized_in(cx: &mut gpui::TestAppContext) {
+    use crate::workbench::layout::Part;
+    let (workbench, cx) = workbench_with_terminals(1, cx);
+    workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("workbench.action.terminal.resizePaneUp", Vec::new(), window, cx));
+    let (old, new, size) = workbench.update(cx, |workbench, _| {
+        let size = (workbench.part_grid.grid.as_ref().unwrap().size(Part::Panel).round() as i64).to_string();
+        let old = workbench.profile_storage.clone();
+        let new = std::sync::Arc::new(std::sync::Mutex::new(storage::Storage::in_memory()));
+        let application = workbench.application_storage.clone();
+        workbench.restore_profile_state(new.clone(), application);
+        (old, new, size)
+    });
+    cx.executor().advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    assert_eq!(old.lock().unwrap().get("workbench.panel.size"), Some(size.as_str()), "the profile of the resize keeps the size");
+    assert_eq!(new.lock().unwrap().get("workbench.panel.size"), None, "the next profile gets no size of another's");
+}

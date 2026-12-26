@@ -258,6 +258,7 @@ impl Workbench {
     /// `setAuxiliaryBarMaximized`: the side bar, the panel and the editor hide around the shown secondary side bar,
     /// and come back as they were with the bar at its earlier width. False when the state was already `maximized`.
     pub(super) fn set_auxiliary_bar_maximized(&mut self, maximized: bool, cx: &mut Context<Self>) -> bool {
+        self.flush_part_layout();
         if maximized == self.is_auxiliary_bar_maximized() {
             return false;
         }
@@ -321,7 +322,8 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Stores the part sizes the resize keys left waiting: once they rest, and before the window or its storage goes.
+    /// Stores the part sizes the resize keys left waiting: once they rest, and before the window
+    /// or its storage goes or a part is maximized.
     pub(super) fn flush_part_layout(&mut self) {
         if self.part_grid.layout_store.take().is_some() && self.part_grid.grid.is_some() {
             self.store_part_layout();
@@ -330,6 +332,8 @@ impl Workbench {
 
     /// `toggleMaximizedPanel`: hides the editor, keeping the panel's size to come back at.
     pub(super) fn toggle_maximized_panel(&mut self, cx: &mut Context<Self>) {
+        // The size the resize keys left waiting is the panel's own, not the maximized one.
+        self.flush_part_layout();
         let Some(grid) = self.part_grid.grid.as_ref() else { return };
         let horizontal = grid.arrangement().panel.is_horizontal();
         let panel_size = grid.is_visible(Part::Panel).then(|| grid.size(Part::Panel));

@@ -1397,6 +1397,8 @@ impl Workbench {
     /// Switches to the profile's and the application's storage and reads the command history, the quick input
     /// position, the notification filters and the hidden toolbar items from them.
     pub fn restore_profile_state(&mut self, profile: Arc<Mutex<Storage>>, application: Arc<Mutex<Storage>>) {
+        // The sizes the resize keys left waiting belong to the profile they ran in.
+        self.flush_part_layout();
         self.profile_storage = profile;
         self.application_storage = application;
         self.kwin_blur_ready = true;
