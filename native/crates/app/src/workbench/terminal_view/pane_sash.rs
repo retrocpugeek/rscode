@@ -239,6 +239,17 @@ impl Workbench {
 /// Listen on every painted group body. A press and release can both arrive before the next frame, so the rendered frame
 /// cannot tell us whether a sash is being dragged.
 pub(super) fn track_terminal_pane_sash(workbench: Entity<Workbench>, part: EntityId, window: &mut Window) {
+    let pressed = workbench.clone();
+    window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+        // A drag whose release a hidden view missed ends at the next press, wherever it lands: a press on a sash
+        // starts its own after this.
+        if phase.capture() && event.button == MouseButton::Left && pressed.read(cx).terminal_view.pane_sash.drag.is_some() {
+            pressed.update(cx, |workbench, cx| {
+                workbench.terminal_view.pane_sash.drag = None;
+                gpui::App::notify(cx, part);
+            });
+        }
+    });
     let moved = workbench.clone();
     window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
         if !phase.capture() || moved.read(cx).terminal_view.pane_sash.drag.is_none() {
