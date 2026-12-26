@@ -1360,6 +1360,7 @@ impl Workbench {
             workbench.store_editor_resolver_cache();
             workbench.store_active_side_bar_container();
             workbench.save_named_layout_on_shutdown();
+            workbench.flush_part_layout();
             let restore = workbench.release_kwin_blur_on_quit(&quit_kwin_window, cx);
             async move {
                 // GPUI polls this within its shutdown timeout: the desktop's own blur is back before the process
@@ -1381,6 +1382,7 @@ impl Workbench {
             workbench.store_editor_resolver_cache();
             workbench.store_active_side_bar_container();
             workbench.save_named_layout_on_shutdown();
+            workbench.flush_part_layout();
         })
         .detach();
         workbench.native_title_bar = workbench.setting("window.titleBarStyle") == "native";

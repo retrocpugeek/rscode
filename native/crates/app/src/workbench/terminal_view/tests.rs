@@ -1668,3 +1668,130 @@ fn the_resize_keys_move_the_active_pane_edge_and_the_panel_by_four_cells(cx: &mu
     run("workbench.action.terminal.resizePaneDown", cx);
     assert!((panel(cx) - height).abs() < 1., "Down, toward the bottom edge, shrinks it back");
 }
+
+/// A split group whose second pane reports the mouse, and the input its program got.
+fn split_with_mouse_reports(cx: &mut gpui::TestAppContext) -> (gpui::Entity<Workbench>, [u32; 2], std::rc::Rc<std::cell::RefCell<String>>, &mut gpui::VisualTestContext) {
+    let (workbench, cx) = workbench_with_terminals(0, cx);
+    cx.simulate_resize(size(px(1800.), px(768.)));
+    let input = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+    let ids = workbench.update_in(cx, |workbench, window, cx| {
+        let launch = || crate::terminal::ShellLaunchConfig { extension_pty: true, ..Default::default() };
+        let first = workbench.add_terminal(launch(), None, window, cx);
+        let second = workbench.add_terminal(launch(), Some(first), window, cx);
+        for id in [first, second] {
+            let sink = input.clone();
+            workbench.terminal_view.instance_mut(id).unwrap().process_input = Some(Box::new(move |data| sink.borrow_mut().push_str(data)));
+            workbench.terminal_data(id, b"\x1b[?1002h\x1b[?1006h", window, cx);
+        }
+        workbench.show_terminal_tab(window, cx);
+        [first, second]
+    });
+    cx.run_until_parked();
+    (workbench, ids, input, cx)
+}
+
+/// The last frame's sash can take a press after its pane closed: it starts no drag, and the move after it is safe.
+#[gpui::test]
+fn a_press_on_the_sash_of_a_closed_pane_starts_no_drag(cx: &mut gpui::TestAppContext) {
+    let (workbench, ids, _, cx) = split_with_mouse_reports(cx);
+    let from = cx.debug_bounds("terminal-pane-sash-0").unwrap().center();
+    workbench.update(cx, |workbench, cx| {
+        // No notify: the frame with the sash stays.
+        workbench.terminal_view.remove_from_groups(ids[1]);
+        let press = gpui::MouseDownEvent { position: from, modifiers: gpui::Modifiers::none(), button: gpui::MouseButton::Left, click_count: 1, first_mouse: false };
+        workbench.start_terminal_pane_drag(0, &press, cx.entity_id(), cx);
+        assert!(workbench.terminal_view.pane_sash.drag.is_none(), "the sash has no pane after it");
+    });
+    cx.simulate_mouse_move(from + gpui::point(px(50.), px(0.)), gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+}
+
+/// SplitView keeps the pointer until the release: when a closed pane ends the drag, no program gets the release alone.
+#[gpui::test]
+fn the_release_of_a_canceled_pane_sash_drag_reaches_no_program(cx: &mut gpui::TestAppContext) {
+    let (workbench, ids, input, cx) = split_with_mouse_reports(cx);
+    let from = cx.debug_bounds("terminal-pane-sash-0").unwrap().center();
+    cx.simulate_mouse_down(from, gpui::MouseButton::Left, gpui::Modifiers::none());
+    workbench.update(cx, |workbench, cx| {
+        workbench.terminal_view.remove_from_groups(ids[1]);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    input.take();
+    let to = from + gpui::point(px(-100.), px(0.));
+    cx.simulate_mouse_move(to, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(workbench.read_with(cx, |workbench, _| workbench.terminal_view.pane_sash.drag.is_none()), "the closed pane ends the drag");
+    cx.simulate_mouse_up(to, gpui::MouseButton::Left, gpui::Modifiers::none());
+    assert_eq!(input.take(), "", "the program saw no press, so it gets no release");
+    cx.simulate_mouse_down(to, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_up(to, gpui::MouseButton::Left, gpui::Modifiers::none());
+    assert_eq!(input.take().matches("\x1b[<").count(), 2, "the next click reports again");
+}
+
+/// `SplitView.layout`: a narrow pane has its minimum at the new width when a wider side bar takes some of the panel's.
+#[gpui::test]
+fn a_narrow_pane_keeps_its_minimum_when_the_side_bar_grows(cx: &mut gpui::TestAppContext) {
+    use crate::workbench::layout::Part;
+    let (workbench, ids, _, cx) = split_with_mouse_reports(cx);
+    let from = cx.debug_bounds("terminal-pane-sash-0").unwrap().center();
+    let to = from - gpui::point(px(10_000.), px(0.));
+    cx.simulate_mouse_down(from, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_move(to, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_up(to, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!((pane_widths(&ids, &workbench, cx)[0] - 80.).abs() < 1.);
+    let before = pane_widths(&ids, &workbench, cx);
+    workbench.update(cx, |workbench, cx| {
+        workbench.set_part_hidden(Part::SideBar, false, cx);
+        workbench.part_grid.grid.as_mut().unwrap().resize(Part::SideBar, 800.);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let widths = pane_widths(&ids, &workbench, cx);
+    assert!(widths[1] < before[1] - 400., "the terminals got narrower: {before:?} {widths:?}");
+    assert!((widths[0] - 80.).abs() < 1., "the first pane keeps 80px: {widths:?}");
+}
+
+/// terminalGroup.ts `resizePane` asks for the part of the Terminal view: in the secondary side bar Left and Right
+/// resize that bar, and the panel keeps its size.
+#[gpui::test]
+fn the_resize_keys_resize_the_part_the_terminal_view_is_in(cx: &mut gpui::TestAppContext) {
+    use crate::workbench::layout::Part;
+    let (workbench, cx) = workbench_with_terminals(1, cx);
+    cx.simulate_resize(size(px(1800.), px(768.)));
+    workbench.update_in(cx, |workbench, window, cx| workbench.move_view_container(super::TERMINAL_VIEW_ID, Part::AuxiliaryBar, window, cx));
+    cx.run_until_parked();
+    let sizes = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| [Part::AuxiliaryBar, Part::Panel].map(|part| workbench.part_grid.grid.as_ref().unwrap().size(part)));
+    let cell = workbench.read_with(cx, |workbench, _| workbench.terminal_view.pane_metrics(workbench.terminal_view.active_instance_id().unwrap()).unwrap().cell_width);
+    let run = |command: &'static str, cx: &mut gpui::VisualTestContext| {
+        workbench.update_in(cx, |workbench, window, cx| workbench.execute_command(command, Vec::new(), window, cx));
+        cx.run_until_parked();
+    };
+    let [bar, panel] = sizes(cx);
+    run("workbench.action.terminal.resizePaneLeft", cx);
+    assert!((sizes(cx)[0] - (bar + 4. * cell)).abs() < 1., "Left grows the bar at the right: {:?}", sizes(cx));
+    run("workbench.action.terminal.resizePaneRight", cx);
+    assert!((sizes(cx)[0] - bar).abs() < 1., "Right, toward its edge, shrinks it back: {:?}", sizes(cx));
+    run("workbench.action.terminal.resizePaneUp", cx);
+    run("workbench.action.terminal.resizePaneDown", cx);
+    assert_eq!(sizes(cx)[1], panel, "the panel is not the terminal's part");
+}
+
+/// The size the resize keys leave is stored when they rest, and at once when the window's state is saved before that.
+#[gpui::test]
+fn a_resized_panel_is_stored_before_the_window_goes(cx: &mut gpui::TestAppContext) {
+    use crate::workbench::layout::Part;
+    let (workbench, cx) = workbench_with_terminals(1, cx);
+    let stored = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.profile_storage.lock().unwrap().get("workbench.panel.size").map(str::to_owned));
+    let size = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| Some((workbench.part_grid.grid.as_ref().unwrap().size(Part::Panel).round() as i64).to_string()));
+    let grow = |cx: &mut gpui::VisualTestContext| workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("workbench.action.terminal.resizePaneUp", Vec::new(), window, cx));
+    grow(cx);
+    assert_ne!(stored(cx), size(cx), "a key does not write");
+    workbench.update(cx, |workbench, _| workbench.will_save_state());
+    assert_eq!(stored(cx), size(cx), "saving the state writes the waiting size");
+    grow(cx);
+    cx.executor().advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    assert_eq!(stored(cx), size(cx), "the resting keys write it");
+}

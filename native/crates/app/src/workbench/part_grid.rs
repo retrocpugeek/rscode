@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, Context, CursorStyle, DispatchPhase, Div, ElementId, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Size,
+    AnyElement, Context, CursorStyle, DispatchPhase, Div, ElementId, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Size,
     StatefulInteractiveElement, Styled, Task, Window, canvas, div, prelude::FluentBuilder, px,
 };
 use serde_json::{Value, json};
@@ -51,7 +51,7 @@ pub(super) struct PartGrid {
     /// a mouse move; the timer and the last pointer position.
     grippers_hidden: bool,
     grippers_timer: Option<Task<()>>,
-    /// The pending write of the panel size after resize keys (`resize_panel`); each key restarts the wait.
+    /// The pending write of the part sizes after resize keys (`resize_part`); each key restarts the wait.
     layout_store: Option<Task<()>>,
     last_pointer: Option<gpui::Point<Pixels>>,
     /// The main part's visible editors (each grid group's active editor) at the last editor change; `None` until the
@@ -308,17 +308,24 @@ impl Workbench {
         }
     }
 
-    /// `layoutService.resizePart` of the panel: the edge moves by `change` px. The grid clamps it to the panel's
-    /// limits. The size is stored as a sash release stores it, once the keys stop: a write per key is off the key path.
-    pub(super) fn resize_panel(&mut self, change: f32, cx: &mut Context<Self>) {
+    /// `layoutService.resizePart`: the part's edge moves by `change` px. The grid clamps it to the part's limits. The
+    /// size is stored as a sash release stores it, once the keys stop: a write per key is off the key path.
+    pub(super) fn resize_part(&mut self, part: Part, change: f32, cx: &mut Context<Self>) {
         let Some(grid) = self.part_grid.grid.as_mut() else { return };
-        let size = grid.size(Part::Panel) + change;
-        grid.resize(Part::Panel, size);
+        let size = grid.size(part) + change;
+        grid.resize(part, size);
         self.part_grid.layout_store = Some(cx.spawn(async move |workbench, cx| {
             cx.background_executor().timer(LAYOUT_STORE_DELAY).await;
-            let _ = workbench.update(cx, |workbench, cx| workbench.store_part_layout(cx));
+            let _ = workbench.update(cx, |workbench, _| workbench.flush_part_layout());
         }));
         cx.notify();
+    }
+
+    /// Stores the part sizes the resize keys left waiting: once they rest, and before the window or its storage goes.
+    pub(super) fn flush_part_layout(&mut self) {
+        if self.part_grid.layout_store.take().is_some() && self.part_grid.grid.is_some() {
+            self.store_part_layout();
+        }
     }
 
     /// `toggleMaximizedPanel`: hides the editor, keeping the panel's size to come back at.
@@ -535,31 +542,18 @@ impl Workbench {
 
     /// `saveState`'s part sizes, a hidden part's the size it comes back at, and the visibility a sash snapped
     /// (`onDidVisibilityChange`). Upstream saves the sizes on shutdown only; the port saves them after each sash drag,
-    /// as its storage writes synchronously and the app can exit without a shutdown phase. The values are read here and
-    /// written on a background thread, so the main thread never waits on the storage's lock or its file.
-    fn store_part_layout(&self, cx: &App) {
+    /// as its storage writes synchronously and the app can exit without a shutdown phase. It writes in the caller's turn:
+    /// a write left to another thread could land after a later change of the same keys.
+    fn store_part_layout(&self) {
         let grid = self.part_grid.grid.as_ref().expect("a sash drags in the grid");
-        let profile: Vec<(String, String)> = [("sideBar.size", Part::SideBar), ("panel.size", Part::Panel), ("auxiliaryBar.size", Part::AuxiliaryBar)]
-            .into_iter()
-            .map(|(key, part)| (format!("{STORAGE_PREFIX}{key}"), (grid.size(part).round() as i64).to_string()))
-            .collect();
-        let workspace: Vec<(String, String)> = [Part::SideBar, Part::Panel, Part::AuxiliaryBar]
-            .into_iter()
-            .map(|part| (format!("{STORAGE_PREFIX}{}", hidden_key(part)), (!grid.is_visible(part)).to_string()))
-            .collect();
-        let (profile_storage, workspace_storage) = (self.profile_storage.clone(), self.workspace_storage.clone());
-        cx.background_executor()
-            .spawn(async move {
-                let mut profile_storage = profile_storage.lock().unwrap();
-                for (key, value) in profile {
-                    profile_storage.set(&key, value);
-                }
-                let mut workspace_storage = workspace_storage.lock().unwrap();
-                for (key, value) in workspace {
-                    workspace_storage.set(&key, value);
-                }
-            })
-            .detach();
+        let mut profile = self.profile_storage.lock().unwrap();
+        for (key, part) in [("sideBar.size", Part::SideBar), ("panel.size", Part::Panel), ("auxiliaryBar.size", Part::AuxiliaryBar)] {
+            profile.set(&format!("{STORAGE_PREFIX}{key}"), (grid.size(part).round() as i64).to_string());
+        }
+        let mut workspace = self.workspace_storage.lock().unwrap();
+        for part in [Part::SideBar, Part::Panel, Part::AuxiliaryBar] {
+            workspace.set(&format!("{STORAGE_PREFIX}{}", hidden_key(part)), (!grid.is_visible(part)).to_string());
+        }
     }
 
     /// The grid's middle row for a window of `viewport`: every part where the grid puts it, inside its card margins,
@@ -780,7 +774,7 @@ impl Workbench {
                     }
                     released.update(cx, |workbench, cx| {
                         workbench.part_grid.grid.as_mut().expect("a sash drags in the grid").end_sash_drag();
-                        workbench.store_part_layout(cx);
+                        workbench.store_part_layout();
                         cx.notify();
                     });
                 });

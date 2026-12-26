@@ -8,9 +8,9 @@ use std::rc::Rc;
 
 use gpui::{AnyElement, Context, CursorStyle, EntityId, Entity, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Task, Window, canvas, div, prelude::*, px, relative};
 
-use super::Group;
+use super::{Group, SelectionDrag};
 use crate::workbench::Workbench;
-use crate::workbench::layout::Position;
+use crate::workbench::layout::{Part, Position};
 
 /// terminalGroup.ts `Constants.SplitPaneMinSize`.
 const MINIMUM_WIDTH: f32 = 80.;
@@ -104,10 +104,10 @@ pub(super) enum Direction {
 const RESIZE_CELL_COUNT: f32 = 4.;
 
 impl Workbench {
-    /// terminalGroup.ts `resizePane`. The keys across the panel's axis resize the panel (`layoutService.resizePart`),
-    /// shrinking it when they point at its edge. The keys along it move the boundary of the active pane, which is
-    /// the split's only axis here: the panes stand side by side. Up and Down in a split with the panel at a side
-    /// would resize a vertical stack, which the port does not lay out.
+    /// terminalGroup.ts `resizePane`. The keys across the axis of the part the Terminal view is in resize that part
+    /// (`layoutService.resizePart`), shrinking it when they point at its edge. The keys along it move the boundary of
+    /// the active pane, which is the split's only axis here: the panes stand side by side. Up and Down in a split with
+    /// the view at a side would resize a vertical stack, which the port does not lay out.
     pub(super) fn resize_terminal_pane(&mut self, direction: Direction, cx: &mut Context<Self>) {
         let view = &self.terminal_view;
         let group_index = view.active_group;
@@ -115,11 +115,19 @@ impl Workbench {
         let Some(&id) = group.instances.get(group.active) else { return };
         let Some(metrics) = view.pane_metrics(id) else { return };
         let horizontal_key = matches!(direction, Direction::Left | Direction::Right);
-        let panel = self.arrangement().panel;
+        let part = self.panel_view_part(super::TERMINAL_VIEW_ID);
+        // `_getPosition`: a side bar's is its side, the secondary one's the other.
+        let arrangement = self.arrangement();
+        let position = match (part, arrangement.side_bar) {
+            (Part::SideBar, side) => side,
+            (Part::AuxiliaryBar, Position::Left) => Position::Right,
+            (Part::AuxiliaryBar, _) => Position::Left,
+            _ => arrangement.panel,
+        };
         let amount = RESIZE_CELL_COUNT * if horizontal_key { metrics.cell_width } else { metrics.cell_height };
-        if horizontal_key != panel.is_horizontal() {
-            let shrink = matches!((panel, direction), (Position::Left, Direction::Left) | (Position::Right, Direction::Right) | (Position::Bottom, Direction::Down) | (Position::Top, Direction::Up));
-            self.resize_panel(if shrink { -amount } else { amount }, cx);
+        if horizontal_key != position.is_horizontal() {
+            let shrink = matches!((position, direction), (Position::Left, Direction::Left) | (Position::Right, Direction::Right) | (Position::Bottom, Direction::Down) | (Position::Top, Direction::Up));
+            self.resize_part(part, if shrink { -amount } else { amount }, cx);
         } else if horizontal_key && self.resize_terminal_pane_split(group_index, direction, amount) {
             self.notify_terminal_parts(id, cx);
         }
@@ -209,14 +217,15 @@ impl Workbench {
     }
 
     /// A press on a sash: a double click gives the panes equal widths, any other press starts a drag.
-    fn start_terminal_pane_drag(&mut self, index: usize, event: &MouseDownEvent, part: EntityId, cx: &mut Context<Self>) {
+    pub(super) fn start_terminal_pane_drag(&mut self, index: usize, event: &MouseDownEvent, part: EntityId, cx: &mut Context<Self>) {
         let view = &mut self.terminal_view;
         let width = view.pane_sash.width.get();
         let Some(current) = view.groups.get_mut(view.active_group) else { return };
         if event.click_count == 2 {
             current.weights.clear();
             view.pane_sash.drag = None;
-        } else if width > 0. {
+        } else if width > 0. && index + 1 < current.instances.len() {
+            // The sash is the last frame's: a pane that closed since then can have taken it along.
             let start = weights(current, width);
             let px_per_weight = width / start.iter().sum::<f32>();
             view.pane_sash.drag = Some(Drag { panes: current.instances.clone(), index, from: f32::from(event.position.x), start, px_per_weight });
@@ -247,6 +256,8 @@ pub(super) fn track_terminal_pane_sash(workbench: Entity<Workbench>, part: Entit
             // The drag belongs to the group of its panes: when a split, a closed pane or a moved terminal changed them, it ends.
             let Some(group) = view.groups.iter().position(|group| group.instances == drag.panes) else {
                 view.pane_sash.drag = None;
+                // The button is still down: its release must not reach a mouse-reporting program that saw no press.
+                view.selecting = SelectionDrag::Canceled;
                 gpui::App::notify(cx, part);
                 return;
             };
