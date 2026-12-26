@@ -323,7 +323,7 @@ impl Workbench {
     }
 
     /// Stores the part sizes the resize keys left waiting: once they rest, and before the window
-    /// or its storage goes or a part is maximized.
+    /// or its storage goes, a part is maximized, the panel moves or a sash is dragged.
     pub(super) fn flush_part_layout(&mut self) {
         if self.part_grid.layout_store.take().is_some() && self.part_grid.grid.is_some() {
             self.store_part_layout();
@@ -365,6 +365,8 @@ impl Workbench {
 
     /// `setPanelPosition`: the panel shows, keeps its size for the other direction and moves next to the editor.
     pub(super) fn set_panel_position(&mut self, position: Position, cx: &mut Context<Self>) {
+        // The grid is laid out anew below: the size the resize keys left waiting is the one before that.
+        self.flush_part_layout();
         if !self.is_part_visible(Part::Panel) {
             self.set_part_hidden(Part::Panel, false, cx);
         }
@@ -550,9 +552,20 @@ impl Workbench {
     /// a write left to another thread could land after a later change of the same keys.
     fn store_part_layout(&self) {
         let grid = self.part_grid.grid.as_ref().expect("a sash drags in the grid");
+        // A maximized part's size is the one it comes back at, as `parts_layout_state` reads it, never the maximized one.
+        let restored = [
+            (Part::Panel, self.is_panel_maximized().then_some(if grid.arrangement().panel.is_horizontal() { PANEL_LAST_HEIGHT_KEY } else { PANEL_LAST_WIDTH_KEY })),
+            (Part::AuxiliaryBar, self.is_auxiliary_bar_maximized().then_some(AUXILIARY_BAR_LAST_SIZE_KEY)),
+        ];
         let mut profile = self.profile_storage.lock().unwrap();
         for (key, part) in [("sideBar.size", Part::SideBar), ("panel.size", Part::Panel), ("auxiliaryBar.size", Part::AuxiliaryBar)] {
-            profile.set(&format!("{STORAGE_PREFIX}{key}"), (grid.size(part).round() as i64).to_string());
+            let size = match restored.iter().find(|(maximized, _)| *maximized == part) {
+                Some((_, Some(last))) => profile.get(last).map(str::to_owned),
+                _ => Some((grid.size(part).round() as i64).to_string()),
+            };
+            if let Some(size) = size {
+                profile.set(&format!("{STORAGE_PREFIX}{key}"), size);
+            }
         }
         let mut workspace = self.workspace_storage.lock().unwrap();
         for part in [Part::SideBar, Part::Panel, Part::AuxiliaryBar] {
@@ -737,6 +750,8 @@ impl Workbench {
                 cx.listener(move |workbench, event: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
                     let position = if vertical { event.position.x } else { event.position.y };
+                    // The resize keys' waiting write must not store this drag before its release.
+                    workbench.flush_part_layout();
                     workbench.part_grid.grid.as_mut().expect("sashes are drawn with the grid").start_sash_drag(sash, f32::from(position), event.modifiers.alt);
                     cx.notify();
                 }),

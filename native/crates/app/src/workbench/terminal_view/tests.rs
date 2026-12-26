@@ -1847,3 +1847,88 @@ fn a_resized_panel_is_stored_in_the_profile_it_was_resized_in(cx: &mut gpui::Tes
     assert_eq!(old.lock().unwrap().get("workbench.panel.size"), Some(size.as_str()), "the profile of the resize keeps the size");
     assert_eq!(new.lock().unwrap().get("workbench.panel.size"), None, "the next profile gets no size of another's");
 }
+
+fn stored_panel_size(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext) -> Option<String> {
+    workbench.read_with(cx, |workbench, _| workbench.profile_storage.lock().unwrap().get("workbench.panel.size").map(str::to_owned))
+}
+
+fn panel_size(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext) -> Option<String> {
+    workbench.read_with(cx, |workbench, _| Some((workbench.part_grid.grid.as_ref().unwrap().size(crate::workbench::layout::Part::Panel).round() as i64).to_string()))
+}
+
+fn run_command(workbench: &gpui::Entity<Workbench>, command: &'static str, cx: &mut gpui::VisualTestContext) {
+    workbench.update_in(cx, |workbench, window, cx| workbench.execute_command(command, Vec::new(), window, cx));
+}
+
+fn rest_the_resize_keys(cx: &mut gpui::VisualTestContext) {
+    cx.executor().advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+}
+
+/// A resize key in a maximized panel stores the size the panel comes back at, never the maximized one.
+#[gpui::test]
+fn a_resize_key_in_a_maximized_panel_stores_the_size_it_comes_back_at(cx: &mut gpui::TestAppContext) {
+    let (workbench, cx) = workbench_with_terminals(1, cx);
+    let size = panel_size(&workbench, cx);
+    run_command(&workbench, "workbench.action.toggleMaximizedPanel", cx);
+    cx.run_until_parked();
+    run_command(&workbench, "workbench.action.terminal.resizePaneUp", cx);
+    run_command(&workbench, "workbench.action.toggleMaximizedPanel", cx);
+    rest_the_resize_keys(cx);
+    assert_eq!(stored_panel_size(&workbench, cx), size, "restored");
+    run_command(&workbench, "workbench.action.toggleMaximizedPanel", cx);
+    cx.run_until_parked();
+    run_command(&workbench, "workbench.action.terminal.resizePaneUp", cx);
+    rest_the_resize_keys(cx);
+    assert_eq!(stored_panel_size(&workbench, cx), size, "still maximized");
+}
+
+/// The size the resize keys leave is stored before the panel's position is applied again, which lays the grid out anew.
+#[gpui::test]
+fn a_resized_panel_is_stored_before_its_position_is_applied_again(cx: &mut gpui::TestAppContext) {
+    let (workbench, cx) = workbench_with_terminals(1, cx);
+    run_command(&workbench, "workbench.action.terminal.resizePaneUp", cx);
+    let size = panel_size(&workbench, cx);
+    run_command(&workbench, "workbench.action.positionPanelBottom", cx);
+    rest_the_resize_keys(cx);
+    assert_eq!(stored_panel_size(&workbench, cx), size);
+}
+
+/// The size the resize keys leave is stored when a part's sash is pressed: the unfinished drag is not stored for it.
+#[gpui::test]
+fn a_resized_panel_is_stored_before_a_part_sash_is_dragged(cx: &mut gpui::TestAppContext) {
+    use crate::workbench::layout::Part;
+    let (workbench, cx) = workbench_with_terminals(1, cx);
+    run_command(&workbench, "workbench.action.terminal.resizePaneUp", cx);
+    cx.run_until_parked();
+    let size = panel_size(&workbench, cx);
+    let [x, _, width, height] = workbench.read_with(cx, |workbench, _| workbench.part_grid.grid.as_ref().unwrap().part_bounds(Part::Editor).unwrap());
+    // The sash fills the 4px gap after the editor, below the 35px title bar.
+    let sash = gpui::point(px(x + width / 2.), px(35. + height + 2.));
+    cx.simulate_mouse_move(sash, None, gpui::Modifiers::none());
+    cx.simulate_mouse_down(sash, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_move(sash - gpui::point(px(0.), px(50.)), gpui::MouseButton::Left, gpui::Modifiers::none());
+    assert_ne!(panel_size(&workbench, cx), size, "the sash is dragged");
+    rest_the_resize_keys(cx);
+    assert_eq!(stored_panel_size(&workbench, cx), size);
+    cx.simulate_mouse_up(sash - gpui::point(px(0.), px(50.)), gpui::MouseButton::Left, gpui::Modifiers::none());
+}
+
+/// A pane sash drag whose release a hidden view missed ends at the next press on a pane: that click's release is its own.
+#[gpui::test]
+fn a_pane_sash_drag_left_in_a_hidden_view_does_not_take_the_next_click(cx: &mut gpui::TestAppContext) {
+    use crate::workbench::layout::Part;
+    let (workbench, ids, input, cx) = split_with_mouse_reports(cx);
+    let from = cx.debug_bounds("terminal-pane-sash-0").unwrap().center();
+    cx.simulate_mouse_down(from, gpui::MouseButton::Left, gpui::Modifiers::none());
+    workbench.update(cx, |workbench, cx| workbench.set_part_hidden(Part::Panel, true, cx));
+    cx.run_until_parked();
+    cx.simulate_mouse_up(from, gpui::MouseButton::Left, gpui::Modifiers::none());
+    workbench.update(cx, |workbench, cx| workbench.set_part_hidden(Part::Panel, false, cx));
+    cx.run_until_parked();
+    input.take();
+    let at = workbench.read_with(cx, |workbench, _| workbench.terminal_view.pane_bounds[&ids[1]].center());
+    cx.simulate_mouse_down(at, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_up(at, gpui::MouseButton::Left, gpui::Modifiers::none());
+    assert_eq!(input.take().matches("\x1b[<").count(), 2, "the click reports its press and its release");
+}

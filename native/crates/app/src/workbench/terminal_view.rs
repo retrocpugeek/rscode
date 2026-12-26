@@ -2574,6 +2574,8 @@ impl Workbench {
         cx.stop_propagation();
         if event.button == MouseButton::Left {
             self.terminal_view.selecting = SelectionDrag::Idle;
+            // A pane sash drag whose release a hidden view missed must not take this press's release.
+            self.terminal_view.pane_sash.drag = None;
         }
         // xterm.js SelectionService.shouldForceSelection: Shift outside macOS, the configured Option gesture on macOS.
         let force_selection = if cfg!(target_os = "macos") {
